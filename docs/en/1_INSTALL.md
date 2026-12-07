@@ -1,13 +1,12 @@
-# Setup and Installation Guide (PostQ-Tunnel)
+# Setup and installation guide (PostQ-Tunnel)
 
-## 0. Infrastructure Requirements
-- Installed **Go 1.24** or higher (Go 1.26 is recommended).
-- **Public VPS Server** with a dedicated public IP address (e.g., standard Ubuntu/Debian VM).
-- **Domain Name** (e.g., `yourdomain.com`) pointing via A-record to your VPS IP.
-  - *Important:* A **Wildcard record** `*.yourdomain.com` (or CNAME) is required for tunnels to dynamically claim subdomains (e.g., `api.yourdomain.com`).
+## 0. Infrastructure requirements
+- Go 1.24 or newer (Go 1.26 recommended).
+- A public VPS with a dedicated public IP address (such as an Ubuntu or Debian VM).
+- A domain name (for example, `yourdomain.com`) with an A record pointing to the VPS IP, plus a wildcard DNS record `*.yourdomain.com` (or CNAME) so tunnels can claim subdomains dynamically (for example, `api.yourdomain.com`).
 
-## 1. Compiling Binaries
-The project is built on the *Zero-Dependency* paradigm, so you only need to compile two lightweight binaries. In the project root directory, run:
+## 1. Compiling binaries
+PostQ-Tunnel compiles into two standalone Go binaries with no external runtime dependencies. From the project root, run:
 
 ```bash
 # Build the public Edge Server (deployed to the VPS)
@@ -17,39 +16,39 @@ go build -o qtunnel ./cmd/server/main.go
 go build -o qtun ./cmd/qtun/main.go
 ```
 
-## 2. VPS Configuration (Public Gateway)
-Transfer the compiled `qtunnel` file to your server. This server acts as a relay proxy and automatically issues valid SSL certificates.
+## 2. VPS configuration (public gateway)
+Copy the `qtunnel` binary to your server. It terminates public traffic and obtains TLS certificates automatically.
 
-Set variables and start the process (using `systemd` or `tmux` is recommended):
+Export the required environment variables and start the process (running under `systemd` or `tmux` is recommended):
 ```bash
 export QTUN_DOMAIN="tunnels.yourdomain.com"
 export QTUN_EMAIL="admin@yourdomain.com" # Required for Let's Encrypt certificates
+export QTUN_TOKEN="replace-with-strong-random-token" # Required in production for agent auth
 
-# Note: Binding public ports (80 and 443) usually requires root privileges.
+# Note: Binding public ports (80 and 443) usually requires root privileges or CAP_NET_BIND_SERVICE.
 sudo -E ./qtunnel
 ```
-**Ports that MUST be open in the VPS firewall (UFW/Iptables):**
-- `80` and `443` — Public HTTP/HTTPS (for users/browsers).
-- `4443` — PQC TLS Transport (exclusively for your qtun agents' secure connections).
-- `9090` — (Optional) Prometheus metrics tracking (`/metrics`).
+Open these ports in the VPS firewall (UFW or iptables):
+- `80` and `443`: public HTTP and HTTPS traffic for browsers and webhook callers.
+- `4443`: PQC TLS transport reserved for `qtun` agent connections.
+- `9090`: optional Prometheus metrics endpoint (`/metrics`).
 
-## 3. Running the Tunnel Locally (Your PC/Mac)
-On your laptop (or smart home hub) where your services are located:
+## 3. Running the tunnel locally (your PC or Mac)
+Run the agent on the machine where your local services listen.
 
-**A) Instant Port Forwarding (like ngrok)**
-Showcase a local React server:
+Expose a local React development server on a public subdomain:
 ```bash
 ./qtun -server YOUR_VPS_IP:4443 -sub react -local localhost:3000
 ```
-*(Result: accessible via `https://react.tunnels.yourdomain.com`)*
+The service is then reachable at `https://react.tunnels.yourdomain.com`.
 
-**B) Forwarding with Basic Auth Protection**
+Add HTTP Basic Auth protection:
 ```bash
 ./qtun -server YOUR_VPS_IP:4443 -sub internal-api -local localhost:8080 -auth "admin:supersecret"
 ```
 
-**C) Forwarding with IP Filtering (White-List)**
-Restrict access only to corporate VPN devices:
+Restrict access to corporate VPN CIDR ranges (for an internal HTTP admin UI such as pgAdmin or Adminer):
 ```bash
-./qtun -server YOUR_VPS_IP:4443 -sub admin-db -local localhost:5432 -allow-ip "192.168.1.0/24"
+export QTUN_TOKEN="replace-with-strong-random-token"
+./qtun -server tunnels.yourdomain.com:4443 -sub admin-ui -local localhost:8081 -allow-ip "192.168.1.0/24"
 ```

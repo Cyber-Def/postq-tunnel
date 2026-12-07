@@ -11,7 +11,9 @@ LDFLAGS := -s -w -X 'github.com/Cyber-Def/postq-tunnel/internal/version.Version=
 BINARY_CLIENT := release/qtun
 BINARY_SERVER := release/qtunnel
 
-.PHONY: all release clean rebuild check-go
+GO_SOURCES := $(shell find ./cmd ./internal ./pkg -name '*.go' -type f) go.mod go.sum VERSION
+
+.PHONY: all release clean rebuild check-go test fmt e2e
 
 all: check-go release
 
@@ -19,7 +21,7 @@ all: check-go release
 release: $(BINARY_CLIENT) $(BINARY_SERVER)
 
 # Build client binary
-$(BINARY_CLIENT): $(shell find ./cmd/qtun -type f)
+$(BINARY_CLIENT): $(GO_SOURCES)
 	@mkdir -p release
 	GOOS=$$( $(GO) env GOOS ) GOARCH=$$( $(GO) env GOARCH ) \
 	    $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(BINARY_CLIENT) ./cmd/qtun/main.go
@@ -28,7 +30,7 @@ ifeq ($(OS),Darwin)
 endif
 
 # Build server binary
-$(BINARY_SERVER): $(shell find ./cmd/server -type f)
+$(BINARY_SERVER): $(GO_SOURCES)
 	@mkdir -p release
 	GOOS=$$( $(GO) env GOOS ) GOARCH=$$( $(GO) env GOARCH ) \
 	    $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(BINARY_SERVER) ./cmd/server/main.go
@@ -36,9 +38,21 @@ ifeq ($(OS),Darwin)
 	codesign -s - -f $(BINARY_SERVER)
 endif
 
+# Run unit and integration tests with race detector
+test: check-go
+	$(GO) test -v -race ./...
+
+# Format all Go files
+fmt:
+	gofmt -s -w .
+
+# Run end-to-end test script
+e2e: check-go
+	./scripts/e2e_test.sh
+
 # Clean generated files
 clean:
-	@rm -rf release
+	@rm -rf release bin
 
 rebuild: clean release
 

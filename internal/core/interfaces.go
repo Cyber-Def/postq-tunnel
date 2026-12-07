@@ -1,24 +1,42 @@
 package core
 
 import (
-	"net/http"
 	"net"
+	"net/http"
+
 	"github.com/hashicorp/yamux"
 )
 
+// TunnelPolicy holds per-tunnel edge security constraints enforced by the proxy.
+type TunnelPolicy struct {
+	AllowCIDRs   []*net.IPNet
+	BasicAuthUsr string
+	BasicAuthPwd string
+}
+
 // TunnelRegistry manages active tunnels via subdomains.
 type TunnelRegistry interface {
-	// Register adds a new multiplexed session for a given subdomain.
-	Register(subdomain string, session *yamux.Session) error
-	
-	// Unregister removes the active tunnel session.
-	Unregister(subdomain string)
-	
+	// Register adds a new multiplexed session and its security policy for a given subdomain.
+	Register(subdomain string, session *yamux.Session, policy TunnelPolicy) error
+
+	// Unregister removes the active tunnel session only if it matches the given session.
+	// Returns true if the session was removed.
+	Unregister(subdomain string, session *yamux.Session) bool
+
+	// GetPolicy returns the security policy for a registered subdomain.
+	GetPolicy(subdomain string) (TunnelPolicy, bool)
+
+	// HasTunnel reports whether an active tunnel exists for the given subdomain.
+	HasTunnel(subdomain string) bool
+
 	// OpenStream opens a new logical connection in the session to route HTTP requests.
 	OpenStream(subdomain string) (net.Conn, error)
-	
+
 	// TunnelCount returns the number of active tunneled agents.
 	TunnelCount() int
+
+	// CloseAll gracefully closes all active agent sessions.
+	CloseAll()
 }
 
 // Authenticator validates tunnel creation requests based on predefined team/user tokens.
@@ -29,4 +47,12 @@ type Authenticator interface {
 // ProxyMiddleware represents a chainable HTTP middleware handler (e.g., Auth, Rate-Limit).
 type ProxyMiddleware interface {
 	Handle(next http.Handler) http.Handler
+}
+
+// ProxyMiddlewareFunc adapts an ordinary function to the ProxyMiddleware interface.
+type ProxyMiddlewareFunc func(next http.Handler) http.Handler
+
+// Handle calls f(next).
+func (f ProxyMiddlewareFunc) Handle(next http.Handler) http.Handler {
+	return f(next)
 }

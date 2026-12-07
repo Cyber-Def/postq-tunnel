@@ -9,13 +9,16 @@ import (
 // If the structural communication model changes significantly, we bump this.
 const ProtocolVersion = "v1"
 
+// MaxHandshakeSize caps JSON handshake requests and responses at 4KB to prevent memory exhaustion.
+const MaxHandshakeSize = 4096
+
 // HandshakeReq is sent by the qtun agent to the server over the designated auth stream.
 type HandshakeReq struct {
 	Version   string `json:"version"`
 	Subdomain string `json:"subdomain"`
 	Token     string `json:"token"`
-	
-	// Security constraints injected by the Edge Proxy before reaching the agent
+
+	// Security constraints enforced by the Edge Proxy before reaching the agent.
 	AllowCIDRs   []string `json:"allow_cidrs,omitempty"`
 	BasicAuthUsr string   `json:"basic_auth_usr,omitempty"`
 	BasicAuthPwd string   `json:"basic_auth_pwd,omitempty"`
@@ -34,8 +37,7 @@ func WriteHandshake(w io.Writer, req HandshakeReq) error {
 
 func ReadHandshake(r io.Reader) (HandshakeReq, error) {
 	var req HandshakeReq
-	// Cap handshake reads at 4KB to prevent JSON memory exhaustion attacks
-	limitedReader := io.LimitReader(r, 4096)
+	limitedReader := io.LimitReader(r, MaxHandshakeSize)
 	err := json.NewDecoder(limitedReader).Decode(&req)
 	return req, err
 }
@@ -46,6 +48,7 @@ func WriteHandshakeResp(w io.Writer, resp HandshakeResp) error {
 
 func ReadHandshakeResp(r io.Reader) (HandshakeResp, error) {
 	var resp HandshakeResp
-	err := json.NewDecoder(r).Decode(&resp)
+	limitedReader := io.LimitReader(r, MaxHandshakeSize)
+	err := json.NewDecoder(limitedReader).Decode(&resp)
 	return resp, err
 }

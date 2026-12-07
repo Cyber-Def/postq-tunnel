@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+.goreleaser.yaml
+Dockerfile
+Makefile
+README.md
+SECURITY.md
+bin/
+deploy/
+docs/
+release/
+scripts/
+tasks/
+*.test
+*.out
+.DS_Store

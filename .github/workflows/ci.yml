@@ -10,43 +10,58 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Set up Go
-      uses: actions/setup-go@v5
-      with:
-        go-version-file: 'go.mod' # Ensures github uses Go 1.26+ based on your go.mod
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
 
-    - name: Display Go version
-      run: go version
+      - name: Display Go version
+        run: go version
 
-    - name: Download dependencies
-      run: go mod download
+      - name: Check formatting (gofmt)
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Unformatted files:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
 
-    - name: Ensure dependency files are tidy
-      run: go mod tidy && git diff --exit-code go.mod go.sum || (echo "go.mod/go.sum not tidy" && exit 1)
+      - name: Download dependencies
+        run: go mod download
 
-    - name: Run Tests
-      run: go test -v -race ./...
+      - name: Ensure dependency files are tidy
+        run: go mod tidy && git diff --exit-code go.mod go.sum || (echo "go.mod/go.sum not tidy" && exit 1)
 
-    - name: Run Fuzz Tests (seed corpus only in CI)
-      run: |
-        go test -run=FuzzReadHandshake ./internal/core/
-        go test -run=FuzzWriteReadRoundtrip ./internal/core/
+      - name: Run go vet
+        run: go vet ./...
 
-    - name: Run GolangCI-Lint
-      run: |
-        go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
-        golangci-lint run --timeout=5m
+      - name: Run Tests
+        run: go test -v -race ./...
 
-    - name: Run Govulncheck
-      run: |
-        go install golang.org/x/vuln/cmd/govulncheck@latest
-        govulncheck ./...
+      - name: Run Fuzz Tests
+        run: |
+          go test -fuzz=FuzzReadHandshake -fuzztime=5s ./internal/core/
+          go test -fuzz=FuzzWriteReadRoundtrip -fuzztime=5s ./internal/core/
 
-    - name: Build Agent (qtun)
-      run: go build -v -o qtun ./cmd/qtun/main.go
+      - name: Run GolangCI-Lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+          args: --timeout=5m
 
-    - name: Build Server (qtunnel)
-      run: go build -v -o qtunnel ./cmd/server/main.go
+      - name: Run Govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Build Agent (qtun) and Server (qtunnel)
+        run: |
+          go build -v -o qtun ./cmd/qtun/main.go
+          go build -v -o qtunnel ./cmd/server/main.go
+
+      - name: Run E2E Test
+        run: ./scripts/e2e_test.sh

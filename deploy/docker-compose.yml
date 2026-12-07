@@ -4,23 +4,26 @@
 # Usage:
 #   1. docker compose up
 #   2. The edge server listens on :8080 (HTTP) and :4443 (PQC agent control plane)
-#   3. The agent mounts subdomain "demo" → your local service at :3000
+#   3. The agent mounts subdomain "demo" -> your local service at :3000
 #   4. Curl: curl -H "Host: demo.localhost" http://localhost:8080/
 #
-# Production (with Let's Encrypt):
-#   Set QTUN_DOMAIN=your.domain.com and QTUN_EMAIL=admin@your.domain.com
+# Production (with Let's Encrypt On-Demand HTTPS):
+#   - Set QTUN_DOMAIN=tunnels.your.domain.com, QTUN_EMAIL=admin@your.domain.com, and a strong QTUN_TOKEN
+#   - Set QTUN_INSECURE=false on the agent (it will verify the server's Let's Encrypt certificate)
+#   - Uncomment ports 80:80 and 443:443 + cap_add: [NET_BIND_SERVICE] below
 #
 # Security notes:
-#   - Port 9090 (metrics/health) is bound to 127.0.0.1 only — not publicly exposed.
-#   - Port 4443 (agent control plane) should be firewall-restricted in production
-#     to accept only known agent IPs.
-#   - Services communicate over an isolated internal Docker network.
+#   - Port 9090 (metrics/health) is published to host 127.0.0.1 only — not publicly exposed.
+#   - Port 4443 (agent control plane) requires QTUN_TOKEN authentication and should be firewall-restricted in production.
+#   - Services communicate over an isolated Docker network.
 
 networks:
   tunnel-internal:
-    # Isolated network: qtunnel ↔ qtun communicate here, not the default bridge
     driver: bridge
     internal: false # qtunnel needs internet for Let's Encrypt; qtun needs host access
+
+volumes:
+  certmagic-data:
 
 services:
   # Edge Server — public-facing PQC proxy
@@ -28,20 +31,31 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: postq-tunnel/qtunnel:latest
+    image: postq-tunnel:latest
     ports:
-      - "8080:8080" # HTTP reverse proxy (or HTTPS with Let's Encrypt)
+      # Production HTTPS (uncomment when QTUN_DOMAIN is set):
+      # - "80:80"
+      # - "443:443"
+      - "8080:8080" # Local HTTP reverse proxy (when QTUN_DOMAIN is empty)
       - "4443:4443" # PQC TLS control plane for agents
-      - "127.0.0.1:9090:9090" # Metrics/health: localhost only, never public
+      - "127.0.0.1:9090:9090" # Metrics/health: host localhost only, never public
+    # Required for binding :80/:443 as non-root UID 65534 in production HTTPS mode:
+    # cap_add:
+    #   - NET_BIND_SERVICE
+    volumes:
+      - certmagic-data:/data
     networks:
       - tunnel-internal
     environment:
       - QTUN_DOMAIN=${QTUN_DOMAIN:-} # Leave empty for local HTTP mode
-      - QTUN_EMAIL=${QTUN_EMAIL:-} # ACME registration email (production)
+      - QTUN_EMAIL=${QTUN_EMAIL:-}   # ACME registration email (production)
+      - QTUN_TOKEN=${QTUN_TOKEN:-dev-local-token}
+      # Bind metrics on container interface so host 127.0.0.1:9090 port publishing can reach it
+      - QTUN_METRICS_ADDR=0.0.0.0:9090
     restart: unless-stopped
     healthcheck:
-      # Use the qtunnel binary itself to probe: scratch has no wget/curl
-      test: [ "/qtunnel", "--version" ]
+      # Probes http://127.0.0.1:9090/healthz of the live server (scratch has no curl/wget)
+      test: ["/qtunnel", "-healthcheck"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -49,20 +63,17 @@ services:
 
   # Agent — connects from the inside, forwards traffic to a local service
   qtun:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    image: postq-tunnel/qtun:latest
-    # Switch to agent binary (qtunnel is the default ENTRYPOINT)
-    entrypoint: [ "/qtun" ]
+    image: postq-tunnel:latest
+    entrypoint: ["/qtun"]
     depends_on:
       qtunnel:
         condition: service_healthy
     networks:
       - tunnel-internal
     environment:
-      - QTUN_TOKEN=${QTUN_TOKEN:-}
-    # Compose interpolates ${VAR} in command at deploy time
+      - QTUN_TOKEN=${QTUN_TOKEN:-dev-local-token}
+      # Local dev uses self-signed dummy cert on :4443; set false in production with QTUN_DOMAIN or QTUN_CA_CERT
+      - QTUN_INSECURE=${QTUN_INSECURE:-true}
     command:
       - "-server=${QTUN_SERVER:-qtunnel:4443}"
       - "-sub=${QTUN_SUB:-demo}"

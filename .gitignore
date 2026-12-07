@@ -33,3 +33,14 @@ release/*
 
 tasks/
 tasks/*
+
+.gemini/
+.gemini/*
+.openai/
+.openai/*
+.claude/
+.claude/*
+.anthropic/
+.anthropic/*
+.codegraph/
+.codegraph/*

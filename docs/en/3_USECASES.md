@@ -1,39 +1,34 @@
-# Real User Stories (Use Cases)
+# Common use cases
 
-*How engineers and AI architects solve daily problems with PostQ-Tunnel.*
+## 1. Receiving webhooks on local automation tools (n8n, Langflow)
+Suppose you run [n8n](https://n8n.io/) or Langflow on a local Mac Studio and need to receive external webhooks from Stripe or the Telegram Bot API. Exposing the raw dashboard port directly to the internet leaves the admin UI open to public scanners.
 
-## 🤖 Use Case 1: Protecting Local AI Automation (n8n, Langflow)
-**Context (Problem):** You host complex automated workflows via [n8n](https://n8n.io/) or Langflow on a local Mac Studio. You absolutely need external webhooks (e.g., Stripe payments or Telegram Bot API). But exposing your raw n8n dashboard to the public risks RCE attacks on your Mac.
-**Solution:**
-Secure the tunnel with the built-in IP whitelist and BasicAuth.
+Combine an IP allowlist with Basic Auth at the edge:
 ```bash
 # Allow UI access only from the corporate VPN, protected by a password:
 ./qtun -server yourvps.com:4443 -sub n8n -local localhost:5678 -allow-ip "198.51.100.0/24" -auth "admin:superHardPass"
 ```
-**Result:** The admin panel is completely hidden behind the Edge server. Standard Zero-Trust architecture is achieved in a single command.
+Requests from outside the CIDR range or without valid credentials are rejected on the VPS before reaching your machine.
 
-## 🧠 Use Case 2: Secure Access to Personal LLMs (Open WebUI / OpenClaw)
-**Context (Problem):** You're running Llama 3 locally via Ollama + Open WebUI. You want to query your chatbot away from home on your iPhone, but you don't want someone scraping your URL and mining queries on your GPU.
-**Solution:**
-Launch an authenticated tunnel.
+## 2. Remote access to a local LLM interface (Open WebUI / OpenClaw)
+If you run Llama 3 locally through Ollama and Open WebUI, you may want to reach it from your phone over cellular data without letting random scanners burn GPU time on your endpoint.
+
+Start the tunnel with Basic Auth enabled:
 ```bash
 ./qtun -sub mygpt -local localhost:3000 -auth "aimaster:secureai"
 ```
-**Result:** Accessing `https://mygpt.tunnels...` from your phone prompts for a password block directly at the proxy layer. ISPs only observe quantum-encrypted TLS noise.
+Opening `https://mygpt.tunnels...` on your phone prompts for credentials at the proxy, while traffic between the proxy and your home machine stays encrypted with post-quantum TLS.
 
-## 🛠️ Use Case 3: "Wormhole" to an Internal Database
-**Context (Problem):** A staging PostgreSQL database is behind strict corporate NAT with no static IP. A contractor (DevOps) needs temporary access from home.
-**Solution:**
-Run qtun from inside the corporate network to your VPS:
+## 3. Temporary access to an internal database admin UI
+A staging database and its web admin UI (such as pgAdmin or Adminer on `localhost:8081`) often sit behind corporate NAT without a public IP. When an external engineer needs temporary access from home, run `qtun` from a host inside the office network:
 ```bash
-./qtun -sub testdb -local localhost:5432 -auth "devops:token"
+./qtun -server tunnels.yourdomain.com:4443 -sub testdb-ui -local localhost:8081 -auth "devops:secret"
 ```
-**Result:** The remote DevOps can connect securely (e.g. via DataGrip/DBeaver). Internal firewalls are never breached.
+The engineer opens `https://testdb-ui.tunnels...` in a browser with Basic Auth and PQC transport encryption, and no inbound firewall ports need to be opened on the corporate perimeter.
 
-## 📱 Use Case 4: Rapid Cross-Device Preview
-**Context (Problem):** You're building a React/Vite frontend on `localhost:5173`. You need to preview animations on an iPad over a 4G connection.
-**Solution:**
+## 4. Testing a frontend build on mobile devices
+When working on a React or Vite app on `localhost:5173`, you can test layout and animations on an iPad or phone over 4G without pushing a preview build to Vercel:
 ```bash
 ./qtun -sub preview -local localhost:5173
 ```
-**Result:** The second you finish testing, you hit `Ctrl+C`. The tunnel vanishes instantly with Graceful Shutdown. No Vercel deployment junk is left behind.
+Press `Ctrl+C` when finished; the agent closes the session and the edge server unmounts the route immediately.

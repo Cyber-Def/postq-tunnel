@@ -9,6 +9,12 @@ builds:
   - id: qtun
     main: ./cmd/qtun/main.go
     binary: qtun
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/Cyber-Def/postq-tunnel/internal/version.Version={{ .Version }}
+      - -X github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime={{ .Date }}
     env:
       - CGO_ENABLED=0
     goos:
@@ -22,6 +28,12 @@ builds:
   - id: qtunnel
     main: ./cmd/server/main.go
     binary: qtunnel
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/Cyber-Def/postq-tunnel/internal/version.Version={{ .Version }}
+      - -X github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime={{ .Date }}
     env:
       - CGO_ENABLED=0
     goos:
@@ -33,12 +45,14 @@ builds:
       - arm64
 
 archives:
-  - format: tar.gz
+  - formats:
+      - tar.gz
     name_template: >-
       {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats:
+          - zip
 
 checksum:
   name_template: 'checksums.txt'

@@ -1,44 +1,55 @@
-# PostQ-Tunnel Security & Threat Model
+# PostQ-Tunnel security and threat model
 
-This document outlines the security architecture, accepted risks, and threat models for **PostQ-Tunnel**, an experimental post-quantum secure tunneling proxy.
+## 1. System overview
 
-## 1. System Overview
+PostQ-Tunnel has two binaries. The edge server (`qtunnel`) runs on a public host and terminates incoming HTTP/HTTPS requests. The agent (`qtun`) runs inside a private or local network, dials out to the edge server, and forwards incoming streams to a local HTTP service.
 
-PostQ-Tunnel consists of two major moving parts:
-- **Edge Server (qtunnel)**: A public-facing proxy exposed to the Internet, acting as a gateway.
-- **Agent (qtun)**: A client deployed on a restricted / local network, dialing out to the Edge Server to proxy traffic securely. 
+All control-plane and tunneled bytes between `qtun` and `qtunnel` run over TLS 1.3 using `X25519MLKEM768`.
 
-All traffic between the Agent and the Edge Server is secured at the transport layer using an experimental Post-Quantum TLS 1.3 implementation, leveraging **X25519MLKEM768**.
+## 2. Threat model
 
-## 2. Threat Model
+The design assumes four attacker profiles:
+1. A passive network observer who records encrypted traffic between the agent and the server to decrypt it later with a quantum computer ("Store Now, Decrypt Later", or SNDL).
+2. An active network attacker who can drop, alter, inject, delay, or attempt to downgrade packets between the agent and the server.
+3. An internet client sending malformed HTTP requests, spoofed forwarding headers, or credential-stuffing traffic to the edge server.
+4. An unauthenticated or malicious agent trying to claim subdomains, exhaust tunnel or stream slots, or flood handshakes on `:4443`.
 
-We assume the following attacker capabilities:
-1. **Network Sniffer (Passive MITM)**: Can intercept, record, and log all ciphertext traveling between the Agent and the Server. The attacker may store the traffic to attempt decryption in the future via a cryptographically relevant quantum computer (CRQC), known as "Store Now, Decrypt Later" (SNDL).
-2. **Active Network Attacker (Active MITM)**: Can drop, modify, inject, or delay packets between the Agent and Server.
-3. **Malicious Client**: An arbitrary entity on the internet sending malformed HTTP payloads to the Edge Server in an attempt to fingerprint, crash, or exploit the underlying system.
-4. **Malicious Agent**: A compromised internal agent trying to exhaust resources on the Edge Server (e.g., initiating infinite streams).
+## 3. Security properties and mitigations
 
-## 3. Security Properties & Mitigations
+### 3.1 Post-quantum cryptography and crypto hygiene
 
-### 3.1 Post-Quantum Cryptography (PQC) & Crypto-Hygiene
-To defend against SNDL (Store Now, Decrypt Later) attacks, PostQ-Tunnel enforces:
-- **Hybrid Key Exchange (KEM & Parameters)**: TLS connections are established using `X25519MLKEM768`. It combines the heavily audited classical `X25519` elliptic curve with the standardized lattice-based `ML-KEM-768` (Kyber).
-- **Key Schedule & Zeroing Memory**: To minimize cryptographic surface area and complexity, PostQ-Tunnel intentionally avoids rolling a custom cryptographic key-schedule or manual memory zeroization (which is highly volatile with Go's Garbage Collector). Instead, all ephemeral key generation, derivation, and memory erasure (zeroing) are strictly delegated to standard Go 1.24+ `crypto/tls` internals, inheriting robust upstream security auditing.
-- **Forward Secrecy**: Temporary session keys are derived using standard TLS 1.3 key derivation functions and are automatically discarded post-session.
+Control-plane TLS 1.3 connections accept only `X25519MLKEM768`, which pairs classical `X25519` with lattice-based `ML-KEM-768`. Classical-only curves are disabled, and both sides verify the negotiated curve after handshake via `ConnectionState().CurveID`.
 
-### 3.2 DoS and Resource Exhaustion
-- **Multiplexer Constraints**: We rely on Yamux for multiplexing. It is constrained directly by configuration blocks limiting `MaxStreamWindowSize = 1MB` and `StreamCloseTimeout = 5m`. 
-- **Timeouts**: Handshakes enforce hard `SetDeadline(10s)` limits to prevent attackers from hanging TLS sockets and holding computational resources hostage.
-- **Connection Rate-Limiting**: (Planned / In Development) - Token buckets at the TCP layer to prevent SYN/TLS handshake flooding.
+Agents verify the server certificate against system roots by default (matching Let's Encrypt certificates managed by CertMagic in production) or against a custom PEM file supplied with `-ca-cert`. Disabling verification requires `-insecure` or `QTUN_INSECURE=true`, intended only for local testing.
 
-### 3.3 Access Control & Protocol Defenses
-- **Agent Mutual Authentication**: Agents must supply a verified authentication token during the multiplexed initial stream (`HandshakeReq`). If invalid, the connection proxy is immediately dropped.
-- **IP Whitelisting**: Connections to mounted domains can optionally be restricted to supplied CIDRs by the agent.
+Ephemeral key generation, key derivation, and memory zeroing are handled by Go's standard `crypto/tls` package. `SessionTicketsDisabled: true` turns off TLS 1.3 session ticket resumption on the control plane so each connection performs a fresh key exchange.
 
-## 4. Accepted Risks
-- **Cryptographic Novelty**: `ML-KEM` relies on relatively young lattice-based mathematical hardness assumptions. If vulnerabilities are discovered in `ML-KEM`, the system correctly falls back to its `X25519` hybrid pair.
-- **Endpoint Compromise**: If the Edge Server or Agent host is fully compromised (root access), all data flowing through them in plaintext is fully disclosed. PQC only secures data *in transit*. 
-- **Side-Channel Attacks**: Go's experimental implementations of ML-KEM might eventually be found to be susceptible to certain timing/power-analysis attacks.
+### 3.2 DoS and resource limits
 
-## 5. Reporting Vulnerabilities
-If you discover a vulnerability, please DO NOT open a public issue. Reach out to the core maintainers privately.
+Before running a TLS handshake, the server enforces a per-IP token bucket of `10` handshakes per second across at most `10,000` tracked IPs, along with a global cap of `64` concurrent in-flight handshakes.
+
+`Registry` permits up to `100` active tunnels and `256` concurrent streams per tunnel. Yamux sessions set `MaxStreamWindowSize = 1MB`, `StreamCloseTimeout = 5m`, and `AcceptBacklog = 256`.
+
+Handshake request and response decoders cap reads at `4KB` with `io.LimitReader`. Deadlines apply to TLS handshakes, JSON handshake messages, HTTP request headers, idle connections, and upstream response headers.
+
+### 3.3 Access control and protocol checks
+
+Agents authenticate during handshake with a shared token (`QTUN_TOKEN` or `-token`) checked via `subtle.ConstantTimeCompare`. When `QTUN_DOMAIN` is set, the server refuses to start without a token unless `-allow-unauthenticated` is passed explicitly.
+
+Tunnels can restrict client IPs with `-allow-ip`. The proxy ignores `X-Forwarded-For` unless `RemoteAddr` matches a CIDR listed in `QTUN_TRUSTED_PROXIES`, so direct clients cannot spoof their source address.
+
+Per-tunnel Basic Auth (`-auth` or `QTUN_AUTH`) checks both username and password with `subtle.ConstantTimeCompare`. After 20 failed credential attempts from one IP within 30 seconds, a bounded sliding-window limiter responds with `429 Too Many Requests` for 1 minute.
+
+CertMagic On-Demand TLS issues certificates only for `QTUN_DOMAIN` and currently mounted subdomains. The metrics and health server (`/metrics`, `/healthz`, `/readyz`) binds to `127.0.0.1:9090` by default.
+
+## 4. Accepted risks
+
+`ML-KEM` depends on lattice hardness assumptions that are newer than classical elliptic-curve assumptions. Because `X25519MLKEM768` is a hybrid key exchange, connection confidentiality still holds under classical `X25519` if a weakness is found in `ML-KEM`.
+
+Transport encryption only protects data in transit. If either the edge server host or the agent host is compromised, plaintext traffic passing through that machine is exposed.
+
+Running the agent with `-insecure` skips server authentication and allows an active MITM on `:4443`. Do not enable `-insecure` outside local development.
+
+## 5. Reporting vulnerabilities
+
+If you find a security vulnerability, do not open a public issue. Contact the maintainers privately.

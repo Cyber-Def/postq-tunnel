@@ -2,28 +2,54 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/Cyber-Def/postq-tunnel/internal/version"
 	"github.com/Cyber-Def/postq-tunnel/pkg/client"
 	"github.com/Cyber-Def/postq-tunnel/pkg/logger"
 )
 
+const (
+	initialBackoff = 1 * time.Second
+	maxBackoff     = 30 * time.Second
+)
+
+// jitteredBackoff applies +/-25% random jitter to prevent thundering-herd reconnect storms.
+func jitteredBackoff(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	factor := 0.75 + rand.Float64()*0.5 // [0.75, 1.25)
+	return time.Duration(float64(base) * factor)
+}
+
 func main() {
 	logger.InitLogger()
-	cfg := client.ParseFlags()
-	
-	slog.Info("Starting qtun agent", "target", cfg.LocalTarget)
-	
+	cfg, err := client.ParseFlags()
+	if err != nil {
+		logger.Fatal("Invalid agent configuration", "error", err)
+	}
+
+	if cfg.ShowVersion {
+		version.PrintBanner("qtun (Agent)")
+		return
+	}
+
+	slog.Info("Starting qtun agent", "version", version.Version, "server", cfg.ServerAddr, "subdomain", cfg.Subdomain, "target", cfg.LocalTarget)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	
-	// Implement auto-reconnect mechanism with exponential backoff algorithm
-	backoff := 1 * time.Second
-	maxBackoff := 30 * time.Second
+
+	backoff := initialBackoff
+	cfg.OnConnected = func(_ string) {
+		backoff = initialBackoff
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -32,22 +58,30 @@ func main() {
 		}
 
 		err := client.RunTunnel(ctx, cfg)
-		if err != nil {
-			slog.Error("Tunnel transport dropped/failed", "error", err)
-		} else {
-			slog.Info("Tunnel gracefully closed by manual termination.")
+		if err == nil {
+			slog.Info("Tunnel gracefully closed.")
 			break
 		}
 
-		slog.Info("Reconnecting to Edge Server...", "backoff", backoff)
-		
+		var rejectedErr *client.RejectedError
+		if errors.As(err, &rejectedErr) {
+			logger.Fatal("Tunnel registration rejected by server", "reason", rejectedErr.Reason)
+		}
+
+		slog.Error("Tunnel transport dropped/failed", "error", err)
+
+		wait := jitteredBackoff(backoff)
+		slog.Info("Reconnecting to Edge Server...", "backoff", wait.Round(time.Millisecond))
+
+		timer := time.NewTimer(wait)
 		select {
-		case <-time.After(backoff):
+		case <-timer.C:
 		case <-ctx.Done():
+			timer.Stop()
 			slog.Info("Context cancelled during backoff, shutting down.")
 			return
 		}
-		
+
 		backoff *= 2
 		if backoff > maxBackoff {
 			backoff = maxBackoff
