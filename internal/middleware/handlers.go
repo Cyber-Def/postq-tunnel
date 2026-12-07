@@ -137,11 +137,9 @@ func BasicAuthMiddleware(expectedUser, expectedPass string, limiter *ratelimit.A
 			return
 		}
 
-		clientIP := ""
+		clientIP := r.RemoteAddr
 		if ip := ClientIP(r, trustedProxies); ip != nil {
 			clientIP = ip.String()
-		} else {
-			clientIP = r.RemoteAddr
 		}
 
 		if limiter != nil && limiter.IsBlocked(clientIP) {

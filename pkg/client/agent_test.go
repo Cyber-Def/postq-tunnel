@@ -63,7 +63,7 @@ func TestRunTunnel_RejectedVsNetworkError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	// Reject first connection explicitly, drop second connection mid-handshake.
 	go func() {

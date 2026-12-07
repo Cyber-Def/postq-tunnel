@@ -95,7 +95,7 @@ func TestRegistryLimitsAndSafeUnregister(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	serverSessCh := make(chan *tls.Conn, 2)
 	go func() {
@@ -116,9 +116,12 @@ func TestRegistryLimitsAndSafeUnregister(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dial1.Close()
-	clientY1, _ := tunnel.ClientSession(dial1)
-	defer clientY1.Close()
+	defer func() { _ = dial1.Close() }()
+	clientY1, err := tunnel.ClientSession(dial1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = clientY1.Close() }()
 	go func() {
 		for {
 			s, err := clientY1.Accept()
@@ -130,18 +133,27 @@ func TestRegistryLimitsAndSafeUnregister(t *testing.T) {
 			}()
 		}
 	}()
-	srvY1, _ := tunnel.ServerSession(<-serverSessCh)
-	defer srvY1.Close()
+	srvY1, err := tunnel.ServerSession(<-serverSessCh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvY1.Close() }()
 
 	dial2, err := tunnel.DialPQC(ctx, ln.Addr().String(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dial2.Close()
-	clientY2, _ := tunnel.ClientSession(dial2)
-	defer clientY2.Close()
-	srvY2, _ := tunnel.ServerSession(<-serverSessCh)
-	defer srvY2.Close()
+	defer func() { _ = dial2.Close() }()
+	clientY2, err := tunnel.ClientSession(dial2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = clientY2.Close() }()
+	srvY2, err := tunnel.ServerSession(<-serverSessCh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvY2.Close() }()
 
 	// MaxTunnels = 1, MaxStreamsPerTunnel = 1.
 	reg := NewRegistryWithLimits(1, 1)
@@ -211,7 +223,7 @@ func TestEndToEndProxyWithMiddlewareAndGracefulShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pqcLn.Close()
+	defer func() { _ = pqcLn.Close() }()
 
 	reg := NewRegistry()
 	defer reg.CloseAll()
@@ -242,7 +254,7 @@ func TestEndToEndProxyWithMiddlewareAndGracefulShutdown(t *testing.T) {
 					_ = sess.Close()
 					return
 				}
-				defer stream.Close()
+				defer func() { _ = stream.Close() }()
 
 				req, err := core.ReadHandshake(stream)
 				if err != nil {
@@ -323,7 +335,7 @@ func TestEndToEndProxyWithMiddlewareAndGracefulShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without Basic Auth, got %d", resp.StatusCode)
 	}
@@ -337,7 +349,7 @@ func TestEndToEndProxyWithMiddlewareAndGracefulShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotBody, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with valid creds, got %d", resp.StatusCode)
 	}

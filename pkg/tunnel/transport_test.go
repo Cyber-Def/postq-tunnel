@@ -31,7 +31,7 @@ func TestPQCTransport_CertVerificationAndStrictMLKEM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListenPQC failed: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	go func() {
 		for {
@@ -40,7 +40,7 @@ func TestPQCTransport_CertVerificationAndStrictMLKEM(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				if tc, ok := conn.(*tls.Conn); ok {
 					_ = tc.Handshake()
 				}
@@ -53,7 +53,7 @@ func TestPQCTransport_CertVerificationAndStrictMLKEM(t *testing.T) {
 
 	// 1. Default strict verification without CA file MUST fail against self-signed cert.
 	if c, err := DialPQCWithOptions(ctx, ln.Addr().String(), ClientTLSOptions{}); err == nil {
-		c.Close()
+		_ = c.Close()
 		t.Fatal("expected TLS verification failure for untrusted self-signed certificate")
 	}
 
@@ -66,7 +66,7 @@ func TestPQCTransport_CertVerificationAndStrictMLKEM(t *testing.T) {
 		t.Fatalf("DialPQCWithOptions with CACertFile failed: %v", err)
 	}
 	state := conn.ConnectionState()
-	conn.Close()
+	_ = conn.Close()
 	if err := VerifyPQCState(state); err != nil {
 		t.Fatalf("VerifyPQCState failed: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestPQCTransport_CertVerificationAndStrictMLKEM(t *testing.T) {
 	}
 	d := &tls.Dialer{Config: downgradeCfg}
 	if c, err := d.DialContext(ctx, "tcp", ln.Addr().String()); err == nil {
-		c.Close()
+		_ = c.Close()
 		t.Fatal("expected PQC server to reject classical CurveP256-only downgrade handshake")
 	}
 }

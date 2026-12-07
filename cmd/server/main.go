@@ -94,7 +94,7 @@ func runHealthcheck(metricsAddr string) int {
 	if err != nil {
 		return 1
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return 1
 	}
@@ -419,7 +419,7 @@ func handleAgentConnection(
 		_ = session.Close()
 		return
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	// Stream handshake deadline.
 	_ = stream.SetDeadline(time.Now().Add(5 * time.Second))

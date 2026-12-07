@@ -125,14 +125,14 @@ func RunTunnel(ctx context.Context, cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("dial PQC edge server: %w", err)
 	}
-	defer tlsConn.Close()
+	defer func() { _ = tlsConn.Close() }()
 
 	// 2. Wrap the Quantum-secure connection in Yamux client multiplexer.
 	session, err := tunnel.ClientSession(tlsConn)
 	if err != nil {
 		return fmt.Errorf("create yamux client session: %w", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	// Close the Yamux session promptly when ctx is cancelled so Accept() unblocks.
 	done := make(chan struct{})
@@ -150,7 +150,7 @@ func RunTunnel(ctx context.Context, cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("open handshake stream: %w", err)
 	}
-	defer handshakeStream.Close()
+	defer func() { _ = handshakeStream.Close() }()
 
 	_ = handshakeStream.SetDeadline(time.Now().Add(10 * time.Second))
 
@@ -224,7 +224,7 @@ type closeWriter interface {
 // proxyLocal pipes raw TCP bytes bidirectionally between an incoming server stream and localTarget,
 // preserving half-close semantics so responses are never truncated.
 func proxyLocal(ctx context.Context, remoteStream net.Conn, localTarget string) {
-	defer remoteStream.Close()
+	defer func() { _ = remoteStream.Close() }()
 
 	dialer := &net.Dialer{Timeout: localDialTimeout}
 	localConn, err := dialer.DialContext(ctx, "tcp", localTarget)
@@ -232,7 +232,7 @@ func proxyLocal(ctx context.Context, remoteStream net.Conn, localTarget string) 
 		slog.Error("Failed to dial local agent service", "target", localTarget, "error", err)
 		return
 	}
-	defer localConn.Close()
+	defer func() { _ = localConn.Close() }()
 
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
