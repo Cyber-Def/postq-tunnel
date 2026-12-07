@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Cyber-Def/postq-tunnel/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/internal/insight"
 	"github.com/Cyber-Def/postq-tunnel/internal/middleware"
 	"github.com/Cyber-Def/postq-tunnel/internal/server"
 	"github.com/Cyber-Def/postq-tunnel/internal/version"
@@ -44,12 +45,22 @@ type serverConfig struct {
 	TLSCertFile          string
 	TLSKeyFile           string
 	TrustedProxies       string
+	MaxResponseTimeout   time.Duration
 	AllowUnauthenticated bool
 }
 
 func envOrDefault(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return def
+}
+
+func envDurationOrDefault(key string, def time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
 	}
 	return def
 }
@@ -72,6 +83,7 @@ func parseServerFlags() serverConfig {
 	flag.StringVar(&cfg.TLSCertFile, "tls-cert", os.Getenv("QTUN_TLS_CERT"), "Optional TLS certificate PEM file for the PQC control plane")
 	flag.StringVar(&cfg.TLSKeyFile, "tls-key", os.Getenv("QTUN_TLS_KEY"), "Optional TLS private key PEM file for the PQC control plane")
 	flag.StringVar(&cfg.TrustedProxies, "trusted-proxies", os.Getenv("QTUN_TRUSTED_PROXIES"), "Comma-separated trusted reverse proxy CIDRs for X-Forwarded-For")
+	flag.DurationVar(&cfg.MaxResponseTimeout, "max-response-timeout", envDurationOrDefault("QTUN_MAX_RESPONSE_TIMEOUT", server.DefaultMaxResponseTimeout), "Maximum per-tunnel upstream response header timeout allowed by agents (env: QTUN_MAX_RESPONSE_TIMEOUT)")
 	flag.BoolVar(&cfg.AllowUnauthenticated, "allow-unauthenticated", envBool("QTUN_ALLOW_UNAUTHENTICATED"), "Allow agents to connect without QTUN_TOKEN (unsafe in production)")
 	flag.Parse()
 	return cfg
@@ -102,6 +114,16 @@ func runHealthcheck(metricsAddr string) int {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "insight" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := insight.RunCLI(ctx, "qtunnel", os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "qtunnel insight error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	cfg := parseServerFlags()
 
 	if cfg.ShowVersion {
@@ -202,7 +224,7 @@ func main() {
 
 	// 4. Start the PQC control plane for connecting agents.
 	pqcReady := make(chan struct{})
-	go startPQCListener(ctx, cfg.PQCAddr, pqcTLSConfig, registry, authenticator, cfg.Domain, pqcReady)
+	go startPQCListener(ctx, cfg.PQCAddr, pqcTLSConfig, registry, authenticator, cfg.Domain, cfg.MaxResponseTimeout, pqcReady)
 
 	select {
 	case <-pqcReady:
@@ -327,6 +349,7 @@ func startPQCListener(
 	registry core.TunnelRegistry,
 	authenticator core.Authenticator,
 	baseDomain string,
+	maxResponseTimeout time.Duration,
 	ready chan<- struct{},
 ) {
 	l, err := tunnel.ListenPQCWithConfig(addr, tlsCfg)
@@ -366,7 +389,7 @@ func startPQCListener(
 		case handshakeSem <- struct{}{}:
 			go func(c net.Conn) {
 				defer func() { <-handshakeSem }()
-				handleAgentConnection(ctx, c, registry, authenticator, baseDomain)
+				handleAgentConnection(ctx, c, registry, authenticator, baseDomain, maxResponseTimeout)
 			}(conn)
 		default:
 			metrics.AddNetError()
@@ -381,8 +404,13 @@ func handleAgentConnection(
 	registry core.TunnelRegistry,
 	authenticator core.Authenticator,
 	baseDomain string,
+	maxResponseTimeout time.Duration,
 ) {
 	start := time.Now()
+	remoteIP := conn.RemoteAddr().String()
+	if h, _, err := net.SplitHostPort(remoteIP); err == nil {
+		remoteIP = h
+	}
 
 	// Total connection + TLS + protocol handshake timeout (10 seconds).
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
@@ -401,7 +429,7 @@ func handleAgentConnection(
 
 	if err := tunnel.VerifyPQCState(tlsConn.ConnectionState()); err != nil {
 		metrics.AddNetError()
-		slog.Warn("Rejected non-PQC agent connection", "remote", conn.RemoteAddr().String(), "error", err)
+		slog.Warn("Rejected non-PQC agent connection", "event", "pqc_rejected", "remote_ip", remoteIP, "error", err)
 		_ = conn.Close()
 		return
 	}
@@ -433,14 +461,17 @@ func handleAgentConnection(
 	metrics.ObserveHandshake(time.Since(start).Milliseconds())
 
 	if req.Version != core.ProtocolVersion {
-		_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: "Unsupported protocol version"})
+		_ = core.WriteHandshakeResp(stream, core.HandshakeResp{
+			Success: false,
+			Error:   fmt.Sprintf("Unsupported protocol version %q (server requires %s)", req.Version, core.ProtocolVersion),
+		})
 		_ = session.Close()
 		return
 	}
 
 	authed, authErr := authenticator.Authenticate(req.Token)
 	if authErr != nil || !authed {
-		slog.Warn("Agent authentication failed", "remote", conn.RemoteAddr().String())
+		slog.Warn("Agent authentication failed", "event", "agent_auth_failed", "remote_ip", remoteIP)
 		_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: "Authentication failed: invalid or missing token"})
 		_ = session.Close()
 		return
@@ -453,17 +484,11 @@ func handleAgentConnection(
 		return
 	}
 
-	allowCIDRs, err := middleware.ParseCIDRs(req.AllowCIDRs)
+	policy, err := server.BuildPolicy(req, maxResponseTimeout)
 	if err != nil {
-		_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: "Invalid allow_cidrs: " + err.Error()})
+		_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: err.Error()})
 		_ = session.Close()
 		return
-	}
-
-	policy := core.TunnelPolicy{
-		AllowCIDRs:   allowCIDRs,
-		BasicAuthUsr: req.BasicAuthUsr,
-		BasicAuthPwd: req.BasicAuthPwd,
 	}
 
 	if err := registry.Register(subdomain, session, policy); err != nil {
@@ -487,12 +512,21 @@ func handleAgentConnection(
 	// Reset underlying connection deadline for long-lived multiplexed streams.
 	_ = conn.SetDeadline(time.Time{})
 
+	mountedAt := time.Now()
 	metrics.AddActiveTunnel(1)
 	slog.Info("Subdomain Mounted",
+		"event", "tunnel_mounted",
 		"subdomain", subdomain,
 		"active_tunnels", registry.TunnelCount(),
+		"auth_mode", server.AuthModeLabel(policy),
 		"ip_whitelist_rules", len(policy.AllowCIDRs),
-		"basic_auth", policy.BasicAuthUsr != "" || policy.BasicAuthPwd != "",
+		"allow_paths", len(policy.AllowPaths),
+		"host_rewrite", policy.HostHeader != "",
+		"response_timeout_sec", int(policy.ResponseTimeout.Seconds()),
+		"max_rps", policy.MaxRPS,
+		"max_concurrency", policy.MaxConcurrency,
+		"max_concurrency_per_ip", policy.MaxConcurrencyPerIP,
+		"max_body_bytes", policy.MaxBodyBytes,
 	)
 
 	go func() {
@@ -504,7 +538,12 @@ func handleAgentConnection(
 		}
 		if registry.Unregister(subdomain, session) {
 			metrics.AddActiveTunnel(-1)
-			slog.Info("Subdomain Unmounted", "subdomain", subdomain, "active_tunnels", registry.TunnelCount())
+			slog.Info("Subdomain Unmounted",
+				"event", "tunnel_unmounted",
+				"subdomain", subdomain,
+				"active_tunnels", registry.TunnelCount(),
+				"duration_sec", int(time.Since(mountedAt).Seconds()),
+			)
 		}
 	}()
 }

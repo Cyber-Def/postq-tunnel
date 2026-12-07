@@ -29,7 +29,32 @@ type ProxyConfig struct {
 	AuthLimiter    *ratelimit.AuthFailLimiter
 }
 
-type subdomainContextKey struct{}
+type requestStateContextKey struct{}
+
+type requestProxyState struct {
+	subdomain string
+	policy    core.TunnelPolicy
+	transport http.RoundTripper
+}
+
+type contextRoundTripper struct {
+	fallback http.RoundTripper
+}
+
+func (rt contextRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if state, ok := req.Context().Value(requestStateContextKey{}).(*requestProxyState); ok && state.transport != nil {
+		return state.transport.RoundTrip(req)
+	}
+	return rt.fallback.RoundTrip(req)
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
 
 // ExtractSubdomain parses an HTTP Host header and extracts a validated lowercase tunnel subdomain.
 // When baseDomain is non-empty, host must be a direct subdomain of baseDomain (<sub>.<baseDomain>).
@@ -76,20 +101,21 @@ func ExtractSubdomain(hostHeader, baseDomain string) (string, error) {
 }
 
 // BuildHandler creates the full Edge HTTP handler with host validation, per-tunnel security
-// middleware (IP whitelist, Basic Auth + lockout), and Yamux-backed reverse proxying.
+// middleware (IP whitelist, RPS/concurrency limits, Basic Auth / API Key + lockout,
+// path allowlist, body size cap), Host header rewriting, and Yamux-backed reverse proxying.
 func BuildHandler(registry core.TunnelRegistry, cfg ProxyConfig) http.Handler {
-	transport := &http.Transport{
+	fallbackTransport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			subdomain, _ := ctx.Value(subdomainContextKey{}).(string)
-			if subdomain == "" {
+			state, _ := ctx.Value(requestStateContextKey{}).(*requestProxyState)
+			if state == nil || state.subdomain == "" {
 				metrics.AddNetError()
 				return nil, errors.New("missing subdomain in request context")
 			}
 
-			stream, err := registry.OpenStream(subdomain)
+			stream, err := registry.OpenStream(state.subdomain)
 			if err != nil {
 				metrics.AddNetError()
-				slog.Error("Proxy dial error", "subdomain", subdomain, "error", err)
+				slog.Error("Proxy dial error", "event", "upstream_error", "subdomain", state.subdomain, "error", err)
 				return nil, err
 			}
 			return &metrics.TrackedConn{Conn: stream}, nil
@@ -97,32 +123,86 @@ func BuildHandler(registry core.TunnelRegistry, cfg ProxyConfig) http.Handler {
 		MaxIdleConns:          200,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: DefaultResponseTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
 	reverseProxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			subdomain, _ := pr.In.Context().Value(subdomainContextKey{}).(string)
+			state, _ := pr.In.Context().Value(requestStateContextKey{}).(*requestProxyState)
+			subdomain := ""
+			hostOverride := ""
+			if state != nil {
+				subdomain = state.subdomain
+				hostOverride = state.policy.HostHeader
+			}
 			pr.SetURL(&url.URL{
 				Scheme: "http",
 				Host:   subdomain + ".tunnel.internal",
 			})
-			// Preserve original Host header for the local backend service.
-			pr.Out.Host = pr.In.Host
+			if hostOverride != "" {
+				pr.Out.Host = hostOverride
+			} else {
+				// Preserve original Host header for the local backend service by default.
+				pr.Out.Host = pr.In.Host
+			}
 			pr.SetXForwarded()
 		},
-		Transport: transport,
-		ErrorLog:  slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
+		// Flush immediately for SSE (vLLM/OpenAI streaming, MCP Streamable HTTP) and NDJSON streams.
+		FlushInterval: -1,
+		Transport:     contextRoundTripper{fallback: fallbackTransport},
+		ErrorLog:      slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, context.Canceled) {
 				return
 			}
+			state, _ := r.Context().Value(requestStateContextKey{}).(*requestProxyState)
+			sub := middleware.SubdomainFromContext(r.Context())
+			clientIP := r.RemoteAddr
+			if ip := middleware.ClientIP(r, cfg.TrustedProxies); ip != nil {
+				clientIP = ip.String()
+			}
+
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				slog.Warn("Request body exceeded limit during streaming read",
+					"event", "body_too_large",
+					"subdomain", sub,
+					"ip", clientIP,
+					"max_bytes", maxBytesErr.Limit,
+				)
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
+
+			if isTimeoutError(err) {
+				metrics.AddUpstreamTimeout()
+				timeoutSec := int(DefaultResponseTimeout.Seconds())
+				if state != nil && state.policy.ResponseTimeout > 0 {
+					timeoutSec = int(state.policy.ResponseTimeout.Seconds())
+				}
+				slog.Error("Upstream response header timeout",
+					"event", "upstream_timeout",
+					"subdomain", sub,
+					"ip", clientIP,
+					"timeout_sec", timeoutSec,
+				)
+				http.Error(w, "Gateway Timeout: tunneled service did not respond in time", http.StatusGatewayTimeout)
+				return
+			}
+
 			metrics.AddNetError()
-			slog.Error("Reverse proxy error", "host", r.Host, "path", r.URL.Path, "error", err)
+			slog.Error("Reverse proxy error",
+				"event", "upstream_error",
+				"subdomain", sub,
+				"host", r.Host,
+				"error", err,
+			)
 			http.Error(w, "Bad Gateway: unable to reach tunneled service", http.StatusBadGateway)
 		},
 	}
+
+	concreteReg, _ := registry.(*Registry)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		subdomain, err := ExtractSubdomain(r.Host, cfg.BaseDomain)
@@ -131,14 +211,41 @@ func BuildHandler(registry core.TunnelRegistry, cfg ProxyConfig) http.Handler {
 			return
 		}
 
-		policy, ok := registry.GetPolicy(subdomain)
-		if !ok {
-			http.Error(w, "Not Found: tunnel is offline or does not exist", http.StatusNotFound)
-			return
+		var (
+			policy      core.TunnelPolicy
+			rateLimiter *ratelimit.IPRateLimiter
+			concLimiter *ratelimit.ConcurrencyLimiter
+			transport   http.RoundTripper
+		)
+
+		if concreteReg != nil {
+			entry, ok := concreteReg.getEntry(subdomain)
+			if !ok {
+				http.Error(w, "Not Found: tunnel is offline or does not exist", http.StatusNotFound)
+				return
+			}
+			policy = entry.policy
+			rateLimiter = entry.rateLimiter
+			concLimiter = entry.concLimiter
+			transport = entry.transport
+		} else {
+			var ok bool
+			policy, ok = registry.GetPolicy(subdomain)
+			if !ok {
+				http.Error(w, "Not Found: tunnel is offline or does not exist", http.StatusNotFound)
+				return
+			}
 		}
 
-		ctx := context.WithValue(r.Context(), subdomainContextKey{}, subdomain)
-		reqWithSub := r.WithContext(ctx)
+		metrics.AddRequest()
+
+		ctx := middleware.WithSubdomain(r.Context(), subdomain)
+		ctx = context.WithValue(ctx, requestStateContextKey{}, &requestProxyState{
+			subdomain: subdomain,
+			policy:    policy,
+			transport: transport,
+		})
+		reqWithCtx := r.WithContext(ctx)
 
 		handler := middleware.Chain(
 			reverseProxy,
@@ -146,11 +253,26 @@ func BuildHandler(registry core.TunnelRegistry, cfg ProxyConfig) http.Handler {
 				return middleware.IPWhitelistMiddleware(policy.AllowCIDRs, cfg.TrustedProxies, next)
 			}),
 			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
+				return middleware.RateLimitMiddleware(rateLimiter, cfg.TrustedProxies, next)
+			}),
+			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
 				return middleware.BasicAuthMiddleware(policy.BasicAuthUsr, policy.BasicAuthPwd, cfg.AuthLimiter, cfg.TrustedProxies, next)
+			}),
+			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
+				return middleware.APIKeyMiddleware(policy.APIKeys, cfg.AuthLimiter, cfg.TrustedProxies, next)
+			}),
+			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
+				return middleware.PathAllowlistMiddleware(policy.AllowPaths, cfg.TrustedProxies, next)
+			}),
+			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
+				return middleware.ConcurrencyMiddleware(concLimiter, cfg.TrustedProxies, next)
+			}),
+			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
+				return middleware.BodySizeMiddleware(policy.MaxBodyBytes, cfg.TrustedProxies, next)
 			}),
 		)
 
-		handler.ServeHTTP(w, reqWithSub)
+		handler.ServeHTTP(w, reqWithCtx)
 	})
 }
 

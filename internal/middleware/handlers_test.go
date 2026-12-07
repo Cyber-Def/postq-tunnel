@@ -1,8 +1,10 @@
 package middleware
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Cyber-Def/postq-tunnel/pkg/ratelimit"
@@ -177,5 +179,183 @@ func TestSSOMiddleware_FailsClosed(t *testing.T) {
 	hEnabled.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("enabled unconfigured SSO with arbitrary cookie got %d, want 501", rec.Code)
+	}
+}
+
+func TestAPIKeyMiddleware_BearerXAPIKeyLockoutAndStripping(t *testing.T) {
+	var seenAuth, seenXAPIKey string
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		seenXAPIKey = r.Header.Get("X-API-Key")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	limiter := ratelimit.NewAuthFailLimiter()
+	defer limiter.Close()
+	keys := [][]byte{[]byte("sk-primary-123"), []byte("sk-secondary-456")}
+	h := APIKeyMiddleware(keys, limiter, nil, okHandler)
+
+	// Missing header -> 401 with Bearer challenge, does NOT trigger lockout.
+	for range 25 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.RemoteAddr = "198.51.100.10:5555"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("missing key got %d, want 401", rec.Code)
+		}
+		if !strings.HasPrefix(rec.Header().Get("WWW-Authenticate"), "Bearer") {
+			t.Fatalf("expected Bearer WWW-Authenticate, got %q", rec.Header().Get("WWW-Authenticate"))
+		}
+	}
+
+	// Valid Bearer token -> 200 and Authorization header is stripped upstream.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.RemoteAddr = "198.51.100.10:5555"
+	req.Header.Set("Authorization", "Bearer sk-primary-123")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid bearer got %d, want 200", rec.Code)
+	}
+	if seenAuth != "" || seenXAPIKey != "" {
+		t.Fatalf("edge credentials leaked upstream: auth=%q x-api-key=%q", seenAuth, seenXAPIKey)
+	}
+
+	// Valid X-API-Key with secondary key -> 200 and stripped upstream.
+	req = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req.RemoteAddr = "198.51.100.10:5555"
+	req.Header.Set("X-API-Key", "sk-secondary-456")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid X-API-Key got %d, want 200", rec.Code)
+	}
+	if seenAuth != "" || seenXAPIKey != "" {
+		t.Fatalf("X-API-Key leaked upstream: auth=%q x-api-key=%q", seenAuth, seenXAPIKey)
+	}
+
+	// 20 invalid Bearer attempts trigger 429 lockout even for a subsequent valid key.
+	for range 20 {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		r.RemoteAddr = "198.51.100.10:5555"
+		r.Header.Set("Authorization", "Bearer wrong-key")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("bad key got %d, want 401", w.Code)
+		}
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.RemoteAddr = "198.51.100.10:5555"
+	req.Header.Set("Authorization", "Bearer sk-primary-123")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("locked out IP got %d, want 429", rec.Code)
+	}
+}
+
+func TestPathAllowlistMiddleware(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	h := PathAllowlistMiddleware([]string{"/v1/", "/mcp", "/health"}, nil, okHandler)
+
+	allowed := []string{
+		"/v1/chat/completions",
+		"/v1/models",
+		"/v1/",
+		"/mcp",
+		"/mcp/",
+		"/mcp/sse",
+		"/health",
+	}
+	for _, p := range allowed {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("path %q got %d, want 200", p, rec.Code)
+		}
+	}
+
+	blocked := []string{
+		"/",
+		"/metrics",
+		"/v10/models",
+		"/mcp-admin",
+		"/healthz",
+		"/v1/../metrics",
+		"/v1/%2e%2e/metrics",
+		"/v1/..%2fmetrics",
+		"/v1\\admin",
+	}
+	for _, p := range blocked {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://example.com"+p, nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("path %q got %d, want 403", p, rec.Code)
+		}
+	}
+}
+
+func TestRateLimitConcurrencyAndBodySizeMiddleware(t *testing.T) {
+	readBodyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.ReadAll(r.Body); err != nil {
+			http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// RPS limiter (burst 1).
+	rl := ratelimit.NewIPRateLimiter(1, 1, 100)
+	defer rl.Close()
+	hRL := RateLimitMiddleware(rl, nil, readBodyHandler)
+	r1 := httptest.NewRequest(http.MethodGet, "/", nil)
+	r1.RemoteAddr = "198.51.100.5:1111"
+	rec1 := httptest.NewRecorder()
+	hRL.ServeHTTP(rec1, r1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first request got %d, want 200", rec1.Code)
+	}
+	rec2 := httptest.NewRecorder()
+	hRL.ServeHTTP(rec2, r1)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("second immediate request got %d, want 429", rec2.Code)
+	}
+
+	// Body size limiter (10 bytes).
+	hBody := BodySizeMiddleware(10, nil, readBodyHandler)
+	rOK := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("1234567890"))
+	recOK := httptest.NewRecorder()
+	hBody.ServeHTTP(recOK, rOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("10-byte body got %d, want 200", recOK.Code)
+	}
+	rBig := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("12345678901"))
+	recBig := httptest.NewRecorder()
+	hBody.ServeHTTP(recBig, rBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("11-byte body got %d, want 413", recBig.Code)
+	}
+
+	// Concurrency limiter.
+	cl := ratelimit.NewConcurrencyLimiter(1, 1)
+	release, ok, _ := cl.Acquire("198.51.100.8")
+	if !ok {
+		t.Fatal("failed to acquire initial slot")
+	}
+	defer release()
+	hConc := ConcurrencyMiddleware(cl, nil, readBodyHandler)
+	rConc := httptest.NewRequest(http.MethodGet, "/", nil)
+	rConc.RemoteAddr = "198.51.100.8:2222"
+	recConc := httptest.NewRecorder()
+	hConc.ServeHTTP(recConc, rConc)
+	if recConc.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-concurrency request got %d, want 429", recConc.Code)
 	}
 }

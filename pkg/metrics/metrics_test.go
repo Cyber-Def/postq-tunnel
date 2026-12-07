@@ -27,6 +27,13 @@ func TestMetricsCountersAndHandlers(t *testing.T) {
 	ObserveHandshake(-5)
 	ObserveHandshake(42)
 	AddNetError()
+	AddRequest()
+	AddRequest()
+	AddAuthFailure()
+	AddAuthLockout()
+	AddRateLimited()
+	AddForbidden()
+	AddUpstreamTimeout()
 
 	out := ProbeMetrics()
 	if strings.HasPrefix(out, "\n") {
@@ -39,6 +46,12 @@ func TestMetricsCountersAndHandlers(t *testing.T) {
 		"qtun_handshakes_total 2\n",
 		"qtun_handshake_latency_ms_total 42\n",
 		"qtun_network_errors_total 1\n",
+		"qtun_requests_total 2\n",
+		"qtun_auth_failures_total 1\n",
+		"qtun_auth_lockouts_total 1\n",
+		"qtun_rate_limited_total 1\n",
+		"qtun_forbidden_total 1\n",
+		"qtun_upstream_timeouts_total 1\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected metrics output to contain %q, got:\n%s", want, out)

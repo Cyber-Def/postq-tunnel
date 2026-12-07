@@ -3,15 +3,24 @@ package core
 import (
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/hashicorp/yamux"
 )
 
-// TunnelPolicy holds per-tunnel edge security constraints enforced by the proxy.
+// TunnelPolicy holds per-tunnel edge security and traffic constraints enforced by the proxy.
 type TunnelPolicy struct {
-	AllowCIDRs   []*net.IPNet
-	BasicAuthUsr string
-	BasicAuthPwd string
+	AllowCIDRs          []*net.IPNet
+	BasicAuthUsr        string
+	BasicAuthPwd        string
+	APIKeys             [][]byte
+	AllowPaths          []string
+	HostHeader          string
+	ResponseTimeout     time.Duration
+	MaxRPS              float64
+	MaxConcurrency      int
+	MaxConcurrencyPerIP int
+	MaxBodyBytes        int64
 }
 
 // TunnelRegistry manages active tunnels via subdomains.

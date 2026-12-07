@@ -29,12 +29,16 @@ type tokenBucket struct {
 	lastRefill time.Time
 }
 
-// HandshakeLimiter limits incoming connections per IP using a bounded per-IP token bucket.
+// IPRateLimiter is a bounded per-IP token bucket rate limiter.
+type IPRateLimiter = HandshakeLimiter
+
+// HandshakeLimiter limits incoming connections or HTTP requests per IP using a bounded per-IP token bucket.
 type HandshakeLimiter struct {
 	mu         sync.Mutex
 	entries    map[string]*tokenBucket
 	rate       float64
 	burst      float64
+	idleTTL    time.Duration
 	maxEntries int
 	now        func() time.Time
 	stopCh     chan struct{}
@@ -47,11 +51,34 @@ func NewHandshakeLimiter() *HandshakeLimiter {
 	return newHandshakeLimiter(MaxHandshakesPerSecond, MaxHandshakesPerSecond, MaxTrackedIPs, time.Now)
 }
 
+// NewIPRateLimiter creates a bounded per-IP token-bucket rate limiter with the specified rate (req/s) and burst.
+// Call Close() when the limiter is no longer needed to release its background cleanup goroutine.
+func NewIPRateLimiter(rate, burst float64, maxEntries int) *IPRateLimiter {
+	if rate <= 0 {
+		rate = 1
+	}
+	if burst < 1 {
+		burst = 1
+	}
+	if maxEntries <= 0 {
+		maxEntries = MaxTrackedIPs
+	}
+	return newHandshakeLimiter(rate, burst, maxEntries, time.Now)
+}
+
 func newHandshakeLimiter(rate, burst float64, maxEntries int, nowFn func() time.Time) *HandshakeLimiter {
+	idleTTL := handshakeIdleTTL
+	if rate > 0 {
+		// Retain idle buckets long enough for at least 2 full refill periods when rate < 1/s.
+		if refillWindow := time.Duration(float64(time.Second) * (2.0 / rate)); refillWindow > idleTTL {
+			idleTTL = refillWindow
+		}
+	}
 	rl := &HandshakeLimiter{
 		entries:    make(map[string]*tokenBucket),
 		rate:       rate,
 		burst:      burst,
+		idleTTL:    idleTTL,
 		maxEntries: maxEntries,
 		now:        nowFn,
 		stopCh:     make(chan struct{}),
@@ -114,7 +141,7 @@ func (rl *HandshakeLimiter) Allow(addr string) bool {
 
 func (rl *HandshakeLimiter) evictExpiredLocked(now time.Time) {
 	for ip, bucket := range rl.entries {
-		if now.Sub(bucket.lastRefill) > handshakeIdleTTL {
+		if now.Sub(bucket.lastRefill) > rl.idleTTL {
 			delete(rl.entries, ip)
 		}
 	}
@@ -309,4 +336,63 @@ func (al *AuthFailLimiter) cleanup() {
 			al.mu.Unlock()
 		}
 	}
+}
+
+// --- In-Flight Concurrency Limiter ---
+
+// ConcurrencyLimiter caps total and per-IP active concurrent requests for a tunnel.
+// It is critical for protecting local LLM/GPU inference backends (vLLM, llama.cpp, etc.)
+// where even low RPS with long generation times can saturate VRAM/KV-cache.
+type ConcurrencyLimiter struct {
+	mu        sync.Mutex
+	maxGlobal int
+	maxPerIP  int
+	inFlight  int
+	perIP     map[string]int
+}
+
+// NewConcurrencyLimiter creates a concurrency limiter enforcing optional global and per-IP caps.
+// A limit <= 0 disables that dimension.
+func NewConcurrencyLimiter(maxGlobal, maxPerIP int) *ConcurrencyLimiter {
+	return &ConcurrencyLimiter{
+		maxGlobal: maxGlobal,
+		maxPerIP:  maxPerIP,
+		perIP:     make(map[string]int),
+	}
+}
+
+// Acquire reserves an in-flight slot for ip. When ok is true, the caller MUST invoke
+// the returned release function exactly once (calling it multiple times is safe).
+// When ok is false, reason is "tunnel_concurrency" or "ip_concurrency".
+func (cl *ConcurrencyLimiter) Acquire(ip string) (release func(), ok bool, reason string) {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+
+	if cl.maxGlobal > 0 && cl.inFlight >= cl.maxGlobal {
+		return nil, false, "tunnel_concurrency"
+	}
+	if cl.maxPerIP > 0 && cl.perIP[ip] >= cl.maxPerIP {
+		return nil, false, "ip_concurrency"
+	}
+
+	cl.inFlight++
+	if cl.maxPerIP > 0 {
+		cl.perIP[ip]++
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cl.mu.Lock()
+			defer cl.mu.Unlock()
+			cl.inFlight--
+			if cl.maxPerIP > 0 {
+				if n := cl.perIP[ip] - 1; n <= 0 {
+					delete(cl.perIP, ip)
+				} else {
+					cl.perIP[ip] = n
+				}
+			}
+		})
+	}, true, ""
 }

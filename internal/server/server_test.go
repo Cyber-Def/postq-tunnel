@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,7 +17,6 @@ import (
 	"time"
 
 	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/internal/middleware"
 	"github.com/Cyber-Def/postq-tunnel/pkg/client"
 	"github.com/Cyber-Def/postq-tunnel/pkg/ratelimit"
 	"github.com/Cyber-Def/postq-tunnel/pkg/tunnel"
@@ -261,23 +262,24 @@ func TestEndToEndProxyWithMiddlewareAndGracefulShutdown(t *testing.T) {
 					_ = sess.Close()
 					return
 				}
+				if req.Version != core.ProtocolVersion {
+					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: "unsupported version"})
+					_ = sess.Close()
+					return
+				}
 				ok, _ := authenticator.Authenticate(req.Token)
 				if !ok {
 					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: "unauthorized"})
 					_ = sess.Close()
 					return
 				}
-				cidrs, err := middleware.ParseCIDRs(req.AllowCIDRs)
+				policy, err := BuildPolicy(req, DefaultMaxResponseTimeout)
 				if err != nil {
 					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: err.Error()})
 					_ = sess.Close()
 					return
 				}
-				if err := reg.Register(req.Subdomain, sess, core.TunnelPolicy{
-					AllowCIDRs:   cidrs,
-					BasicAuthUsr: req.BasicAuthUsr,
-					BasicAuthPwd: req.BasicAuthPwd,
-				}); err != nil {
+				if err := reg.Register(req.Subdomain, sess, policy); err != nil {
 					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: err.Error()})
 					_ = sess.Close()
 					return
@@ -366,5 +368,310 @@ func TestEndToEndProxyWithMiddlewareAndGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("agent hung on context cancellation (session.Accept did not unblock)")
+	}
+}
+
+func startTestControlPlane(t *testing.T, reg *Registry, token string) (string, string) {
+	t.Helper()
+	cert, err := tunnel.GenerateSelfSignedCert([]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pqcLn, err := tunnel.ListenPQC("127.0.0.1:0", cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pqcLn.Close() })
+
+	authenticator := NewTokenAuthenticator(token, false)
+	go func() {
+		for {
+			c, err := pqcLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				tc := conn.(*tls.Conn)
+				if err := tc.Handshake(); err != nil {
+					_ = conn.Close()
+					return
+				}
+				sess, err := tunnel.ServerSession(tc)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+				stream, err := sess.Accept()
+				if err != nil {
+					_ = sess.Close()
+					return
+				}
+				defer func() { _ = stream.Close() }()
+
+				req, err := core.ReadHandshake(stream)
+				if err != nil || req.Version != core.ProtocolVersion {
+					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: "invalid handshake"})
+					_ = sess.Close()
+					return
+				}
+				if ok, _ := authenticator.Authenticate(req.Token); !ok {
+					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: "unauthorized"})
+					_ = sess.Close()
+					return
+				}
+				policy, err := BuildPolicy(req, DefaultMaxResponseTimeout)
+				if err != nil {
+					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: err.Error()})
+					_ = sess.Close()
+					return
+				}
+				if err := reg.Register(req.Subdomain, sess, policy); err != nil {
+					_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: err.Error()})
+					_ = sess.Close()
+					return
+				}
+				_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: true, AssignedURL: "https://" + req.Subdomain + ".tunnels.test"})
+				go func() {
+					<-sess.CloseChan()
+					reg.Unregister(req.Subdomain, sess)
+				}()
+			}(c)
+		}
+	}()
+	return pqcLn.Addr().String(), caPath
+}
+
+func TestAIReadyEdgeFeatures_VLLMStreamingHostTimeoutAndLimits(t *testing.T) {
+	// Simulated local vLLM / OpenAI-compatible + MCP backend.
+	holdCh := make(chan struct{})
+	inSlowHandler := make(chan struct{}, 4)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("X-Seen-Host", r.Host)
+			w.Header().Set("X-Seen-Auth", r.Header.Get("Authorization"))
+			w.Header().Set("X-Seen-X-API-Key", r.Header.Get("X-API-Key"))
+			_, _ = w.Write([]byte(`{"data":[{"id":"Qwen/Qwen2.5-32B-Instruct"}]}`))
+
+		case "/v1/chat/completions":
+			// SSE streaming endpoint: sends chunk 1 immediately, waits 1200ms (> 1s ResponseHeaderTimeout!),
+			// then sends chunk 2 to prove streaming is flushed immediately and NOT killed by ResponseHeaderTimeout.
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			_, _ = fmt.Fprint(w, "data: {\"token\":\"hello\"}\n\n")
+			flusher.Flush()
+
+			select {
+			case <-time.After(1200 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprint(w, "data: {\"token\":\"world\"}\n\n")
+			flusher.Flush()
+
+		case "/v1/slow-headers":
+			// Delays before writing headers (> 1s tunnel response-timeout -> 504).
+			select {
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+
+		case "/v1/hold":
+			inSlowHandler <- struct{}{}
+			select {
+			case <-holdCh:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+
+		case "/metrics":
+			_, _ = w.Write([]byte("internal_vllm_metrics 1\n"))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer backend.Close()
+	backendTarget := strings.TrimPrefix(backend.URL, "http://")
+
+	reg := NewRegistry()
+	defer reg.CloseAll()
+	authLimiter := ratelimit.NewAuthFailLimiter()
+	defer authLimiter.Close()
+
+	pqcAddr, caPath := startTestControlPlane(t, reg, "agent-tok")
+	edgeSrv := httptest.NewServer(BuildHandler(reg, ProxyConfig{
+		BaseDomain:  "tunnels.test",
+		AuthLimiter: authLimiter,
+	}))
+	defer edgeSrv.Close()
+
+	agentCtx, agentCancel := context.WithCancel(context.Background())
+	defer agentCancel()
+	connected := make(chan string, 1)
+	go func() {
+		_ = client.RunTunnel(agentCtx, &client.Config{
+			ServerAddr:          pqcAddr,
+			Token:               "agent-tok",
+			Subdomain:           "vllm",
+			LocalTarget:         backendTarget,
+			APIKeys:             []string{"sk-vllm-secret"},
+			AllowPaths:          []string{"/v1/"},
+			HostHeader:          "rewrite",
+			ResponseTimeout:     1 * time.Second,
+			MaxConcurrency:      2,
+			MaxConcurrencyPerIP: 1,
+			MaxBodyBytes:        64,
+			CACertFile:          caPath,
+			OnConnected: func(u string) {
+				connected <- u
+			},
+		})
+	}()
+
+	select {
+	case <-connected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for vllm agent")
+	}
+
+	httpClient := edgeSrv.Client()
+	makeReq := func(method, path string, body io.Reader, apiKey string) *http.Request {
+		req, err := http.NewRequest(method, edgeSrv.URL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "vllm.tunnels.test"
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		return req
+	}
+
+	// 1. Missing API key -> 401 with Bearer challenge.
+	resp, err := httpClient.Do(makeReq(http.MethodGet, "/v1/models", nil, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing api key got %d, want 401", resp.StatusCode)
+	}
+
+	// 2. Valid Bearer key -> 200, Host rewritten to backendTarget, Authorization stripped!
+	resp, err = httpClient.Do(makeReq(http.MethodGet, "/v1/models", nil, "sk-vllm-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid api key got %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Seen-Host"); got != backendTarget {
+		t.Fatalf("expected rewritten Host %q, got %q", backendTarget, got)
+	}
+	if got := resp.Header.Get("X-Seen-Auth"); got != "" {
+		t.Fatalf("expected Authorization to be stripped, backend saw %q", got)
+	}
+
+	// 3. Disallowed path (/metrics) -> 403 Forbidden.
+	resp, err = httpClient.Do(makeReq(http.MethodGet, "/metrics", nil, "sk-vllm-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disallowed path /metrics got %d, want 403", resp.StatusCode)
+	}
+
+	// 4. Oversized body (> 64 bytes) -> 413 Request Entity Too Large.
+	resp, err = httpClient.Do(makeReq(http.MethodPost, "/v1/models", strings.NewReader(strings.Repeat("x", 100)), "sk-vllm-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body got %d, want 413", resp.StatusCode)
+	}
+
+	// 5. SSE Streaming: first token arrives quickly (< 500ms) and stream survives past the 1s ResponseHeaderTimeout.
+	sseStart := time.Now()
+	resp, err = httpClient.Do(makeReq(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true}`), "sk-vllm-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE stream got %d, want 200", resp.StatusCode)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() {
+		t.Fatalf("expected first SSE line, err=%v", scanner.Err())
+	}
+	firstLine := scanner.Text()
+	firstLatency := time.Since(sseStart)
+	if !strings.Contains(firstLine, "hello") {
+		t.Fatalf("unexpected first SSE chunk: %q", firstLine)
+	}
+	if firstLatency > 800*time.Millisecond {
+		t.Fatalf("first SSE chunk was buffered instead of flushed immediately (%v)", firstLatency)
+	}
+	restBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || !strings.Contains(string(restBytes), "world") {
+		t.Fatalf("expected second SSE chunk after 1.2s, got %q (err=%v)", string(restBytes), err)
+	}
+
+	// 6. Slow response headers (> 1s per-tunnel ResponseTimeout) -> 504 Gateway Timeout.
+	resp, err = httpClient.Do(makeReq(http.MethodGet, "/v1/slow-headers", nil, "sk-vllm-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("slow upstream headers got %d, want 504", resp.StatusCode)
+	}
+
+	// 7. Per-IP concurrency limit (1): second concurrent request gets 429 Too Many Requests.
+	firstDone := make(chan int, 1)
+	go func() {
+		r, err := httpClient.Do(makeReq(http.MethodGet, "/v1/hold", nil, "sk-vllm-secret"))
+		if err != nil {
+			firstDone <- 0
+			return
+		}
+		_ = r.Body.Close()
+		firstDone <- r.StatusCode
+	}()
+	select {
+	case <-inSlowHandler:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first /v1/hold request to reach backend")
+	}
+
+	resp, err = httpClient.Do(makeReq(http.MethodGet, "/v1/models", nil, "sk-vllm-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second concurrent request from same IP got %d, want 429", resp.StatusCode)
+	}
+
+	close(holdCh)
+	if code := <-firstDone; code != http.StatusOK {
+		t.Fatalf("first held request got %d, want 200", code)
 	}
 }

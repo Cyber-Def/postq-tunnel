@@ -8,13 +8,19 @@ import (
 )
 
 var (
-	activeTunnels     atomic.Int64
-	totalBytesRead    atomic.Uint64
-	totalBytesWritten atomic.Uint64
-	totalHandshakes   atomic.Uint64
-	totalHandshakesMs atomic.Uint64
-	totalNetErrors    atomic.Uint64
-	ready             atomic.Bool
+	activeTunnels        atomic.Int64
+	totalBytesRead       atomic.Uint64
+	totalBytesWritten    atomic.Uint64
+	totalHandshakes      atomic.Uint64
+	totalHandshakesMs    atomic.Uint64
+	totalNetErrors       atomic.Uint64
+	totalRequests        atomic.Uint64
+	totalAuthFailures    atomic.Uint64
+	totalAuthLockouts    atomic.Uint64
+	totalRateLimited     atomic.Uint64
+	totalForbidden       atomic.Uint64
+	totalUpstreamTimeout atomic.Uint64
+	ready                atomic.Bool
 )
 
 // AddActiveTunnel increments or decrements the active tunnel gauge.
@@ -57,6 +63,36 @@ func AddNetError() {
 	totalNetErrors.Add(1)
 }
 
+// AddRequest increments the edge HTTP request counter.
+func AddRequest() {
+	totalRequests.Add(1)
+}
+
+// AddAuthFailure increments the failed authentication attempt counter.
+func AddAuthFailure() {
+	totalAuthFailures.Add(1)
+}
+
+// AddAuthLockout increments the brute-force lockout rejection counter.
+func AddAuthLockout() {
+	totalAuthLockouts.Add(1)
+}
+
+// AddRateLimited increments the RPS / concurrency rate-limit rejection counter.
+func AddRateLimited() {
+	totalRateLimited.Add(1)
+}
+
+// AddForbidden increments the IP whitelist / path allowlist rejection counter.
+func AddForbidden() {
+	totalForbidden.Add(1)
+}
+
+// AddUpstreamTimeout increments the 504 upstream response header timeout counter.
+func AddUpstreamTimeout() {
+	totalUpstreamTimeout.Add(1)
+}
+
 // SetReady sets the server readiness state reported by /readyz.
 func SetReady(v bool) {
 	ready.Store(v)
@@ -75,6 +111,12 @@ func Reset() {
 	totalHandshakes.Store(0)
 	totalHandshakesMs.Store(0)
 	totalNetErrors.Store(0)
+	totalRequests.Store(0)
+	totalAuthFailures.Store(0)
+	totalAuthLockouts.Store(0)
+	totalRateLimited.Store(0)
+	totalForbidden.Store(0)
+	totalUpstreamTimeout.Store(0)
 	ready.Store(false)
 }
 
@@ -86,6 +128,12 @@ func ProbeMetrics() string {
 	handshakes := totalHandshakes.Load()
 	handshakesMs := totalHandshakesMs.Load()
 	netErrors := totalNetErrors.Load()
+	requests := totalRequests.Load()
+	authFailures := totalAuthFailures.Load()
+	authLockouts := totalAuthLockouts.Load()
+	rateLimited := totalRateLimited.Load()
+	forbidden := totalForbidden.Load()
+	upstreamTimeouts := totalUpstreamTimeout.Load()
 
 	return fmt.Sprintf(`# HELP qtun_active_tunnels The total number of active agent tunnels.
 # TYPE qtun_active_tunnels gauge
@@ -110,7 +158,31 @@ qtun_handshake_latency_ms_total %d
 # HELP qtun_network_errors_total Total network or proxying errors.
 # TYPE qtun_network_errors_total counter
 qtun_network_errors_total %d
-`, active, read, written, handshakes, handshakesMs, netErrors)
+
+# HELP qtun_requests_total Total HTTP requests routed to active tunnels.
+# TYPE qtun_requests_total counter
+qtun_requests_total %d
+
+# HELP qtun_auth_failures_total Total failed Basic Auth or API key authentication attempts.
+# TYPE qtun_auth_failures_total counter
+qtun_auth_failures_total %d
+
+# HELP qtun_auth_lockouts_total Total requests rejected by authentication brute-force lockout.
+# TYPE qtun_auth_lockouts_total counter
+qtun_auth_lockouts_total %d
+
+# HELP qtun_rate_limited_total Total requests rejected by per-tunnel RPS or concurrency limits.
+# TYPE qtun_rate_limited_total counter
+qtun_rate_limited_total %d
+
+# HELP qtun_forbidden_total Total requests rejected by IP whitelist or path allowlist rules.
+# TYPE qtun_forbidden_total counter
+qtun_forbidden_total %d
+
+# HELP qtun_upstream_timeouts_total Total upstream response header timeouts (504).
+# TYPE qtun_upstream_timeouts_total counter
+qtun_upstream_timeouts_total %d
+`, active, read, written, handshakes, handshakesMs, netErrors, requests, authFailures, authLockouts, rateLimited, forbidden, upstreamTimeouts)
 }
 
 // MetricsHandler serves Prometheus metrics.

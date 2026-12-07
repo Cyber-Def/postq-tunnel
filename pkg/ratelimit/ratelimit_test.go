@@ -137,3 +137,53 @@ func TestAuthFailLimiter_SlidingWindowLockoutAndReset(t *testing.T) {
 		t.Fatal("active lockout should be preserved when evicting non-blocked entries")
 	}
 }
+
+func TestIPRateLimiter_FractionalRate(t *testing.T) {
+	rl := NewIPRateLimiter(0.5, 1, 10)
+	defer rl.Close()
+	if !rl.Allow("203.0.113.10") {
+		t.Fatal("first request should be allowed")
+	}
+	if rl.Allow("203.0.113.10") {
+		t.Fatal("immediate second request should be denied for 0.5 rps, burst 1")
+	}
+}
+
+func TestConcurrencyLimiter(t *testing.T) {
+	cl := NewConcurrencyLimiter(3, 2)
+
+	r1, ok, _ := cl.Acquire("1.1.1.1")
+	if !ok {
+		t.Fatal("expected acquire 1 to succeed")
+	}
+	r2, ok, _ := cl.Acquire("1.1.1.1")
+	if !ok {
+		t.Fatal("expected acquire 2 to succeed")
+	}
+	// 3rd from same IP blocked by per-IP limit (2).
+	if _, ok, reason := cl.Acquire("1.1.1.1"); ok || reason != "ip_concurrency" {
+		t.Fatalf("expected ip_concurrency rejection, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Another IP takes the 3rd global slot.
+	r3, ok, _ := cl.Acquire("2.2.2.2")
+	if !ok {
+		t.Fatal("expected acquire from 2.2.2.2 to succeed")
+	}
+	// 4th total blocked by global tunnel limit (3).
+	if _, ok, reason := cl.Acquire("3.3.3.3"); ok || reason != "tunnel_concurrency" {
+		t.Fatalf("expected tunnel_concurrency rejection, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Calling release twice must be idempotent and not underflow counts.
+	r1()
+	r1()
+	r2()
+	r3()
+
+	cl.mu.Lock()
+	if cl.inFlight != 0 || len(cl.perIP) != 0 {
+		t.Fatalf("expected clean state after releases, got inFlight=%d perIP=%v", cl.inFlight, cl.perIP)
+	}
+	cl.mu.Unlock()
+}

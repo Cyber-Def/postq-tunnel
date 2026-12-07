@@ -8,11 +8,13 @@ All control-plane and tunneled bytes between `qtun` and `qtunnel` run over TLS 1
 
 ## 2. Threat model
 
-The design assumes four attacker profiles:
+The design assumes six attacker profiles:
 1. A passive network observer who records encrypted traffic between the agent and the server to decrypt it later with a quantum computer ("Store Now, Decrypt Later", or SNDL).
 2. An active network attacker who can drop, alter, inject, delay, or attempt to downgrade packets between the agent and the server.
-3. An internet client sending malformed HTTP requests, spoofed forwarding headers, or credential-stuffing traffic to the edge server.
+3. An internet client sending malformed HTTP requests, spoofed forwarding headers, credential-stuffing traffic, oversized payloads, or path-traversal probes to the edge server.
 4. An unauthenticated or malicious agent trying to claim subdomains, exhaust tunnel or stream slots, or flood handshakes on `:4443`.
+5. A prompt-injected or misbehaving local AI coding agent controlling `qtun mcp` that attempts to expose internal LAN/cloud-metadata hosts, open unauthenticated tunnels, bind privileged ports, or keep tunnels open indefinitely.
+6. An external attacker attempting indirect prompt injection against `qtun insight` / `qtunnel insight` by planting malicious instructions inside HTTP paths, headers, or malformed hostnames that end up in edge logs.
 
 ## 3. Security properties and mitigations
 
@@ -30,17 +32,40 @@ Before running a TLS handshake, the server enforces a per-IP token bucket of `10
 
 `Registry` permits up to `100` active tunnels and `256` concurrent streams per tunnel. Yamux sessions set `MaxStreamWindowSize = 1MB`, `StreamCloseTimeout = 5m`, and `AcceptBacklog = 256`.
 
-Handshake request and response decoders cap reads at `4KB` with `io.LimitReader`. Deadlines apply to TLS handshakes, JSON handshake messages, HTTP request headers, idle connections, and upstream response headers.
+Per-tunnel data-plane protections safeguard local GPUs (vLLM, SGLang, llama.cpp), MCP servers, and webhook endpoints:
+- `-max-rps`: bounded per-IP token bucket rate limiter (`429 Too Many Requests`).
+- `-max-concurrency` and `-max-concurrency-per-ip`: active in-flight request limits (`429 Too Many Requests`), protecting VRAM/KV-cache against low-RPS long-generation saturation.
+- `-max-body-size`: enforces `http.MaxBytesReader` and `Content-Length` checks (`413 Request Entity Too Large`).
+- `-response-timeout`: per-tunnel `ResponseHeaderTimeout` on an isolated `http.Transport` (`504 Gateway Timeout`), bounded by the server's `-max-response-timeout` ceiling (default `10m`) while leaving SSE/chunked streams unbuffered and unaffected after headers arrive.
+
+Handshake request and response decoders enforce `ProtocolVersion = "v2"`, cap reads at `4KB` with `io.LimitReader`, and enable `json.Decoder.DisallowUnknownFields()` so unknown or mismatched security policy fields always fail closed instead of silently registering an unprotected tunnel.
 
 ### 3.3 Access control and protocol checks
 
 Agents authenticate during handshake with a shared token (`QTUN_TOKEN` or `-token`) checked via `subtle.ConstantTimeCompare`. When `QTUN_DOMAIN` is set, the server refuses to start without a token unless `-allow-unauthenticated` is passed explicitly.
 
-Tunnels can restrict client IPs with `-allow-ip`. The proxy ignores `X-Forwarded-For` unless `RemoteAddr` matches a CIDR listed in `QTUN_TRUSTED_PROXIES`, so direct clients cannot spoof their source address.
-
-Per-tunnel Basic Auth (`-auth` or `QTUN_AUTH`) checks both username and password with `subtle.ConstantTimeCompare`. After 20 failed credential attempts from one IP within 30 seconds, a bounded sliding-window limiter responds with `429 Too Many Requests` for 1 minute.
+Edge middleware executes in a fail-closed order (`IP Whitelist → Per-IP RPS → Auth → Path Allowlist → Concurrency → Body Size → Proxy`):
+- **IP Whitelist (`-allow-ip`)**: ignores `X-Forwarded-For` unless `RemoteAddr` matches `QTUN_TRUSTED_PROXIES`.
+- **Basic Auth (`-auth` / `QTUN_AUTH`) and API Key Auth (`-api-key` / `QTUN_API_KEY`)**: mutually exclusive per tunnel. API Key Auth supports `Authorization: Bearer <key>` and `X-API-Key: <key>` with multiple keys for zero-downtime rotation, evaluated across all keys via constant-time comparison. Both schemes share the bounded sliding-window brute-force lockout (20 invalid attempts in 30s → 1-minute `429` lockout). After successful verification, `Authorization` and `X-API-Key` headers are stripped before forwarding upstream so edge secrets never leak to local services or their logs.
+- **Path Allowlist (`-allow-path`)**: restricts access to explicit path prefixes (e.g., `/v1/` for vLLM, `/mcp` for MCP servers, `/webhook/` for n8n), enforcing segment boundaries and rejecting raw or percent-encoded `..` and `\` traversal sequences.
+- **Host Header Rewriting (`-host-header`)**: validated against CR/LF, control characters, and malformed host syntax.
 
 CertMagic On-Demand TLS issues certificates only for `QTUN_DOMAIN` and currently mounted subdomains. The metrics and health server (`/metrics`, `/healthz`, `/readyz`) binds to `127.0.0.1:9090` by default.
+
+### 3.4 Agent-controlled tunnels (`qtun mcp`)
+
+When an AI coding agent manages tunnels over MCP (`stdio`), security constraints are enforced strictly in Go code rather than in model instructions:
+- **Loopback-only targeting**: `open_tunnel` accepts only a numeric TCP port (no hostname/IP input) and always dials a validated loopback address (`127.0.0.1` or `::1`), preventing SSRF against LAN or cloud metadata services. Privileged ports (`<1024`) are blocked by default unless explicitly permitted by the human operator via `-allow-ports`.
+- **Mandatory credentials & random subdomains**: every tunnel gets a cryptographically random `mcp-<hex>` subdomain and high-entropy generated Basic Auth password or Bearer API key. There is no option to open an unauthenticated tunnel, and `list_tunnels` omits raw secrets.
+- **Bounded lifetime & concurrency**: tunnels auto-expire via `context.WithTimeout` (capped by operator `-max-ttl`, default `1h`), active count is capped by `-max-tunnels` (default `3`), and all tunnels terminate immediately when the MCP stdio session closes.
+- **Protocol isolation**: all logs in MCP mode go to `os.Stderr`, and the `qtunnel` server binary does not import `github.com/modelcontextprotocol/go-sdk`.
+
+### 3.5 Offline operational analysis (`insight`)
+
+`qtun insight` and `qtunnel insight` operate completely out of the traffic path:
+- **Two-stage prompt-injection defense**: a deterministic Go pre-aggregator parses structured JSON logs and strips all raw attacker-controlled text (`User-Agent`, arbitrary paths, error strings). Only strictly validated IP addresses, DNS subdomain labels, timestamps, enum labels, and integer counters enter the telemetry JSON sent to the model.
+- **Read-only, zero tools**: requests to OpenAI-compatible `/v1/chat/completions` include no `tools` or `functions`; access enforcement remains exclusively in deterministic edge rules.
+- **Loopback LLM by default**: non-loopback `-llm-url` endpoints are refused unless `-allow-remote-llm` is passed explicitly, preventing accidental transmission of security logs to external cloud APIs. `-no-llm` and `-json` modes require no LLM at all.
 
 ## 4. Accepted risks
 

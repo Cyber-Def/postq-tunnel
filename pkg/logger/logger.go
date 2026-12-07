@@ -1,14 +1,20 @@
 package logger
 
 import (
+	"io"
 	"log/slog"
 	"os"
 )
 
-// InitLogger initializes the global slog instance with a JSON handler.
-// Also configures the default log level and attaches a timestamp to every log.
+// InitLogger initializes the global slog instance with a JSON handler writing to stdout.
 func InitLogger() {
-	handler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	InitLoggerTo(os.Stdout)
+}
+
+// InitLoggerTo initializes the global slog instance with a JSON handler writing to w.
+// Use os.Stderr in stdio protocol modes (such as `qtun mcp`) so logs never corrupt stdout.
+func InitLoggerTo(w io.Writer) {
+	handler := slog.NewJSONHandler(w, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})
 	logger := slog.New(handler)

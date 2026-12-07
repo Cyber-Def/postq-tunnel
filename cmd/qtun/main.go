@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Cyber-Def/postq-tunnel/internal/insight"
+	"github.com/Cyber-Def/postq-tunnel/internal/mcpserver"
 	"github.com/Cyber-Def/postq-tunnel/internal/version"
 	"github.com/Cyber-Def/postq-tunnel/pkg/client"
 	"github.com/Cyber-Def/postq-tunnel/pkg/logger"
@@ -30,6 +33,27 @@ func jitteredBackoff(base time.Duration) time.Duration {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "mcp":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := mcpserver.RunCLI(ctx, os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "qtun mcp error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "insight":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := insight.RunCLI(ctx, "qtun", os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "qtun insight error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
+
 	logger.InitLogger()
 	cfg, err := client.ParseFlags()
 	if err != nil {

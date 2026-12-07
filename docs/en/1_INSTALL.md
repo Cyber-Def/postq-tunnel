@@ -1,54 +1,95 @@
 # Setup and installation guide (PostQ-Tunnel)
 
 ## 0. Infrastructure requirements
-- Go 1.24 or newer (Go 1.26 recommended).
+- Go 1.24 or newer (Go 1.26+ recommended).
 - A public VPS with a dedicated public IP address (such as an Ubuntu or Debian VM).
-- A domain name (for example, `yourdomain.com`) with an A record pointing to the VPS IP, plus a wildcard DNS record `*.yourdomain.com` (or CNAME) so tunnels can claim subdomains dynamically (for example, `api.yourdomain.com`).
+- A domain name (for example, `tunnels.yourdomain.com`) with an A record pointing to the VPS IP, plus a wildcard DNS record `*.tunnels.yourdomain.com` so tunnels can claim subdomains dynamically (for example, `vllm.tunnels.yourdomain.com`).
 
 ## 1. Compiling binaries
 PostQ-Tunnel compiles into two standalone Go binaries with no external runtime dependencies. From the project root, run:
 
 ```bash
-# Build the public Edge Server (deployed to the VPS)
-go build -o qtunnel ./cmd/server/main.go
+# Build both binaries with version metadata
+make release
 
-# Build the local client agent (stays on your PC/Mac)
+# Or build directly
+go build -o qtunnel ./cmd/server/main.go
 go build -o qtun ./cmd/qtun/main.go
 ```
 
-## 2. VPS configuration (public gateway)
-Copy the `qtunnel` binary to your server. It terminates public traffic and obtains TLS certificates automatically.
+Note: The official Go MCP SDK is linked only into `qtun` (for `qtun mcp`). The edge server binary `qtunnel` stays minimal and does not import it.
 
-Export the required environment variables and start the process (running under `systemd` or `tmux` is recommended):
+## 2. VPS configuration (public gateway)
+Copy the `qtunnel` binary to your server. It terminates public HTTPS traffic, enforces per-tunnel edge policies, and obtains Let's Encrypt certificates automatically on demand.
+
+Export the required environment variables and start the process (running under `systemd` or Docker is recommended):
 ```bash
 export QTUN_DOMAIN="tunnels.yourdomain.com"
-export QTUN_EMAIL="admin@yourdomain.com" # Required for Let's Encrypt certificates
+export QTUN_EMAIL="admin@yourdomain.com"          # Required for Let's Encrypt certificates
 export QTUN_TOKEN="replace-with-strong-random-token" # Required in production for agent auth
+export QTUN_MAX_RESPONSE_TIMEOUT="10m"            # Optional ceiling for agent -response-timeout
 
-# Note: Binding public ports (80 and 443) usually requires root privileges or CAP_NET_BIND_SERVICE.
+# Binding ports 80 and 443 typically requires root privileges or CAP_NET_BIND_SERVICE.
 sudo -E ./qtunnel
 ```
+
 Open these ports in the VPS firewall (UFW or iptables):
-- `80` and `443`: public HTTP and HTTPS traffic for browsers and webhook callers.
-- `4443`: PQC TLS transport reserved for `qtun` agent connections.
-- `9090`: optional Prometheus metrics endpoint (`/metrics`).
+- `80` and `443`: public HTTP and HTTPS traffic for API clients, MCP clients, browsers, and webhooks.
+- `4443`: PQC TLS 1.3 (`X25519MLKEM768`) control plane reserved for `qtun` agents.
+- `9090`: Prometheus `/metrics`, `/healthz`, and `/readyz` (bound to `127.0.0.1:9090` by default; keep private).
 
-## 3. Running the tunnel locally (your PC or Mac)
-Run the agent on the machine where your local services listen.
+## 3. Running the agent locally (workstation / GPU server)
+Run `qtun` on the machine hosting your local services (vLLM, MCP server, web app, or automation engine):
 
-Expose a local React development server on a public subdomain:
-```bash
-./qtun -server YOUR_VPS_IP:4443 -sub react -local localhost:3000
-```
-The service is then reachable at `https://react.tunnels.yourdomain.com`.
-
-Add HTTP Basic Auth protection:
-```bash
-./qtun -server YOUR_VPS_IP:4443 -sub internal-api -local localhost:8080 -auth "admin:supersecret"
-```
-
-Restrict access to corporate VPN CIDR ranges (for an internal HTTP admin UI such as pgAdmin or Adminer):
+Expose a local vLLM OpenAI-compatible API with Bearer API key auth, `/v1/` path restriction, and GPU concurrency caps:
 ```bash
 export QTUN_TOKEN="replace-with-strong-random-token"
-./qtun -server tunnels.yourdomain.com:4443 -sub admin-ui -local localhost:8081 -allow-ip "192.168.1.0/24"
+export QTUN_API_KEY="sk-your-generated-api-key"
+
+./qtun \
+  -server tunnels.yourdomain.com:4443 \
+  -sub vllm \
+  -local 127.0.0.1:8000 \
+  -allow-path "/v1/,/health" \
+  -host-header rewrite \
+  -response-timeout 3m \
+  -max-rps 5 \
+  -max-concurrency 8 \
+  -max-concurrency-per-ip 2 \
+  -max-body-size 20MB
+```
+
+Expose an internal browser dashboard with Basic Auth and corporate VPN IP whitelist:
+```bash
+export QTUN_TOKEN="replace-with-strong-random-token"
+export QTUN_AUTH="admin:supersecret"
+
+./qtun \
+  -server tunnels.yourdomain.com:4443 \
+  -sub admin-ui \
+  -local 127.0.0.1:8081 \
+  -allow-ip "192.168.1.0/24"
+```
+
+## 4. Configuring `qtun mcp` for AI coding agents
+Add `qtun mcp` to your MCP client configuration (Claude Code, Cursor, Codex CLI) so the agent can spin up temporary, auth-protected localhost previews on demand:
+
+```json
+{
+  "mcpServers": {
+    "postq-tunnel": {
+      "command": "/usr/local/bin/qtun",
+      "args": [
+        "mcp",
+        "-server", "tunnels.yourdomain.com:4443",
+        "-max-ttl", "1h",
+        "-max-tunnels", "3",
+        "-allow-ports", "3000-3999,5173,8000,8080"
+      ],
+      "env": {
+        "QTUN_TOKEN": "replace-with-strong-random-token"
+      }
+    }
+  }
+}
 ```

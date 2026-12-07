@@ -6,8 +6,9 @@ import (
 )
 
 // ProtocolVersion is embedded in all handshakes to ensure client-server compatibility.
-// If the structural communication model changes significantly, we bump this.
-const ProtocolVersion = "v1"
+// v2 introduces AI-ready edge policies (API keys, host rewriting, per-tunnel timeouts,
+// rate/concurrency limits, path allowlists, body limits) with strict unknown-field rejection.
+const ProtocolVersion = "v2"
 
 // MaxHandshakeSize caps JSON handshake requests and responses at 4KB to prevent memory exhaustion.
 const MaxHandshakeSize = 4096
@@ -18,10 +19,20 @@ type HandshakeReq struct {
 	Subdomain string `json:"subdomain"`
 	Token     string `json:"token"`
 
-	// Security constraints enforced by the Edge Proxy before reaching the agent.
+	// Edge access-control constraints enforced before traffic reaches the agent.
 	AllowCIDRs   []string `json:"allow_cidrs,omitempty"`
 	BasicAuthUsr string   `json:"basic_auth_usr,omitempty"`
 	BasicAuthPwd string   `json:"basic_auth_pwd,omitempty"`
+	APIKeys      []string `json:"api_keys,omitempty"`
+	AllowPaths   []string `json:"allow_paths,omitempty"`
+
+	// Edge proxy behavior & resource limits for AI/LLM, MCP, and webhook workloads.
+	HostHeader          string  `json:"host_header,omitempty"`
+	ResponseTimeoutSec  int     `json:"response_timeout_sec,omitempty"`
+	MaxRPS              float64 `json:"max_rps,omitempty"`
+	MaxConcurrency      int     `json:"max_concurrency,omitempty"`
+	MaxConcurrencyPerIP int     `json:"max_concurrency_per_ip,omitempty"`
+	MaxBodyBytes        int64   `json:"max_body_bytes,omitempty"`
 }
 
 // HandshakeResp is the server's reply.
@@ -38,7 +49,9 @@ func WriteHandshake(w io.Writer, req HandshakeReq) error {
 func ReadHandshake(r io.Reader) (HandshakeReq, error) {
 	var req HandshakeReq
 	limitedReader := io.LimitReader(r, MaxHandshakeSize)
-	err := json.NewDecoder(limitedReader).Decode(&req)
+	dec := json.NewDecoder(limitedReader)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&req)
 	return req, err
 }
 
@@ -49,6 +62,8 @@ func WriteHandshakeResp(w io.Writer, resp HandshakeResp) error {
 func ReadHandshakeResp(r io.Reader) (HandshakeResp, error) {
 	var resp HandshakeResp
 	limitedReader := io.LimitReader(r, MaxHandshakeSize)
-	err := json.NewDecoder(limitedReader).Decode(&resp)
+	dec := json.NewDecoder(limitedReader)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&resp)
 	return resp, err
 }

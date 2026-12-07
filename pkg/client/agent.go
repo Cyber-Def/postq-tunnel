@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,17 +34,25 @@ func (e *RejectedError) Error() string {
 }
 
 type Config struct {
-	ServerAddr   string
-	Token        string
-	Subdomain    string
-	LocalTarget  string
-	AllowCIDRs   string
-	BasicAuthUsr string
-	BasicAuthPwd string
-	CACertFile   string
-	Insecure     bool
-	ShowVersion  bool
-	OnConnected  func(assignedURL string)
+	ServerAddr          string
+	Token               string
+	Subdomain           string
+	LocalTarget         string
+	AllowCIDRs          string
+	BasicAuthUsr        string
+	BasicAuthPwd        string
+	APIKeys             []string
+	AllowPaths          []string
+	HostHeader          string
+	ResponseTimeout     time.Duration
+	MaxRPS              float64
+	MaxConcurrency      int
+	MaxConcurrencyPerIP int
+	MaxBodyBytes        int64
+	CACertFile          string
+	Insecure            bool
+	ShowVersion         bool
+	OnConnected         func(assignedURL string)
 }
 
 func envOrDefault(key, def string) string {
@@ -56,6 +65,55 @@ func envOrDefault(key, def string) string {
 func envBool(key string) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	return v == "1" || v == "true" || v == "yes"
+}
+
+func envDurationOrDefault(key string, def time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return def
+}
+
+func envFloatOrDefault(key string, def float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return def
+}
+
+func envIntOrDefault(key string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, s := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// ResolveHostHeader expands the special "rewrite" keyword into localTarget and validates the header.
+func ResolveHostHeader(raw, localTarget string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.EqualFold(trimmed, "rewrite") {
+		trimmed = strings.TrimSpace(localTarget)
+	}
+	return core.ValidateHostHeader(trimmed)
 }
 
 // ParseAuth parses a "user:pass" Basic Auth credential string.
@@ -84,6 +142,14 @@ func ParseFlagSet(fs *flag.FlagSet, args []string) (*Config, error) {
 	fs.StringVar(&cfg.LocalTarget, "local", envOrDefault("QTUN_LOCAL", "localhost:8080"), "Local service to expose (env: QTUN_LOCAL)")
 	fs.StringVar(&cfg.AllowCIDRs, "allow-ip", os.Getenv("QTUN_ALLOW_IP"), "Comma-separated CIDRs to whitelist (env: QTUN_ALLOW_IP)")
 	authFull := fs.String("auth", os.Getenv("QTUN_AUTH"), "Basic Auth in format 'user:pass' (env: QTUN_AUTH)")
+	apiKeyRaw := fs.String("api-key", os.Getenv("QTUN_API_KEY"), "Comma-separated Bearer / X-API-Key secrets (env: QTUN_API_KEY)")
+	allowPathRaw := fs.String("allow-path", os.Getenv("QTUN_ALLOW_PATH"), "Comma-separated allowed URL path prefixes, e.g. '/v1/,/health' (env: QTUN_ALLOW_PATH)")
+	hostHeaderRaw := fs.String("host-header", os.Getenv("QTUN_HOST_HEADER"), "Rewrite upstream Host header, e.g. 'localhost:8000' or 'rewrite' to match -local (env: QTUN_HOST_HEADER)")
+	fs.DurationVar(&cfg.ResponseTimeout, "response-timeout", envDurationOrDefault("QTUN_RESPONSE_TIMEOUT", 30*time.Second), "Upstream response header timeout, e.g. '120s' or '5m' (env: QTUN_RESPONSE_TIMEOUT)")
+	fs.Float64Var(&cfg.MaxRPS, "max-rps", envFloatOrDefault("QTUN_MAX_RPS", 0), "Max requests per second per client IP, 0=unlimited (env: QTUN_MAX_RPS)")
+	fs.IntVar(&cfg.MaxConcurrency, "max-concurrency", envIntOrDefault("QTUN_MAX_CONCURRENCY", 0), "Max concurrent in-flight requests on this tunnel, 0=server default (env: QTUN_MAX_CONCURRENCY)")
+	fs.IntVar(&cfg.MaxConcurrencyPerIP, "max-concurrency-per-ip", envIntOrDefault("QTUN_MAX_CONCURRENCY_PER_IP", 0), "Max concurrent in-flight requests per client IP, 0=unlimited (env: QTUN_MAX_CONCURRENCY_PER_IP)")
+	maxBodyRaw := fs.String("max-body-size", os.Getenv("QTUN_MAX_BODY_SIZE"), "Max HTTP request body size, e.g. '10MB', '50MB', 0=unlimited (env: QTUN_MAX_BODY_SIZE)")
 	fs.StringVar(&cfg.CACertFile, "ca-cert", os.Getenv("QTUN_CA_CERT"), "Path to custom CA/server PEM certificate for TLS verification (env: QTUN_CA_CERT)")
 	fs.BoolVar(&cfg.Insecure, "insecure", envBool("QTUN_INSECURE"), "Skip TLS certificate verification (local dev only; env: QTUN_INSECURE)")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version information and exit")
@@ -102,6 +168,51 @@ func ParseFlagSet(fs *flag.FlagSet, args []string) (*Config, error) {
 	}
 	cfg.BasicAuthUsr = usr
 	cfg.BasicAuthPwd = pwd
+
+	rawKeys := splitCSV(*apiKeyRaw)
+	if len(rawKeys) > 0 {
+		if _, err := core.ParseAPIKeys(rawKeys); err != nil {
+			return nil, fmt.Errorf("invalid -api-key: %w", err)
+		}
+		cfg.APIKeys = rawKeys
+	}
+	if (cfg.BasicAuthUsr != "" || cfg.BasicAuthPwd != "") && len(cfg.APIKeys) > 0 {
+		return nil, errors.New("cannot use -auth and -api-key on the same tunnel; pick one auth mode")
+	}
+
+	rawPaths := splitCSV(*allowPathRaw)
+	if len(rawPaths) > 0 {
+		parsedPaths, err := core.ParseAllowPaths(rawPaths)
+		if err != nil {
+			return nil, fmt.Errorf("invalid -allow-path: %w", err)
+		}
+		cfg.AllowPaths = parsedPaths
+	}
+
+	resolvedHost, err := ResolveHostHeader(*hostHeaderRaw, cfg.LocalTarget)
+	if err != nil {
+		return nil, fmt.Errorf("invalid -host-header: %w", err)
+	}
+	cfg.HostHeader = resolvedHost
+
+	if cfg.ResponseTimeout < 0 {
+		return nil, errors.New("-response-timeout must be non-negative")
+	}
+	if err := core.ValidateRPS(cfg.MaxRPS); err != nil {
+		return nil, fmt.Errorf("invalid -max-rps: %w", err)
+	}
+	if cfg.MaxConcurrency < 0 {
+		return nil, errors.New("-max-concurrency must be non-negative")
+	}
+	if cfg.MaxConcurrencyPerIP < 0 {
+		return nil, errors.New("-max-concurrency-per-ip must be non-negative")
+	}
+
+	maxBodyBytes, err := core.ParseByteSize(*maxBodyRaw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid -max-body-size: %w", err)
+	}
+	cfg.MaxBodyBytes = maxBodyBytes
 
 	if strings.TrimSpace(cfg.Subdomain) == "" {
 		return nil, errors.New("subdomain is required (-sub or QTUN_SUB)")
@@ -156,20 +267,37 @@ func RunTunnel(ctx context.Context, cfg *Config) error {
 
 	var cidrs []string
 	if cfg.AllowCIDRs != "" {
-		for _, s := range strings.Split(cfg.AllowCIDRs, ",") {
-			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				cidrs = append(cidrs, trimmed)
-			}
+		cidrs = splitCSV(cfg.AllowCIDRs)
+	}
+
+	resolvedHost, err := ResolveHostHeader(cfg.HostHeader, cfg.LocalTarget)
+	if err != nil {
+		return fmt.Errorf("invalid host header: %w", err)
+	}
+
+	responseTimeoutSec := 0
+	if cfg.ResponseTimeout > 0 {
+		responseTimeoutSec = int(cfg.ResponseTimeout / time.Second)
+		if responseTimeoutSec == 0 {
+			responseTimeoutSec = 1
 		}
 	}
 
 	req := core.HandshakeReq{
-		Version:      core.ProtocolVersion,
-		Subdomain:    cfg.Subdomain,
-		Token:        cfg.Token,
-		AllowCIDRs:   cidrs,
-		BasicAuthUsr: cfg.BasicAuthUsr,
-		BasicAuthPwd: cfg.BasicAuthPwd,
+		Version:             core.ProtocolVersion,
+		Subdomain:           cfg.Subdomain,
+		Token:               cfg.Token,
+		AllowCIDRs:          cidrs,
+		BasicAuthUsr:        cfg.BasicAuthUsr,
+		BasicAuthPwd:        cfg.BasicAuthPwd,
+		APIKeys:             cfg.APIKeys,
+		AllowPaths:          cfg.AllowPaths,
+		HostHeader:          resolvedHost,
+		ResponseTimeoutSec:  responseTimeoutSec,
+		MaxRPS:              cfg.MaxRPS,
+		MaxConcurrency:      cfg.MaxConcurrency,
+		MaxConcurrencyPerIP: cfg.MaxConcurrencyPerIP,
+		MaxBodyBytes:        cfg.MaxBodyBytes,
 	}
 
 	if err := core.WriteHandshake(handshakeStream, req); err != nil {

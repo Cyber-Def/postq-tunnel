@@ -12,12 +12,13 @@ import (
 // unexpected crashes, or resource issues in the JSON decoder + io.LimitReader pipeline.
 // Run with: go test -fuzz=FuzzReadHandshake ./internal/core/
 func FuzzReadHandshake(f *testing.F) {
-	f.Add([]byte(`{"version":"v1","subdomain":"myapp","token":"secret"}`))
-	f.Add([]byte(`{"version":"v1","subdomain":"x","token":""}`))
+	f.Add([]byte(`{"version":"v2","subdomain":"myapp","token":"secret"}`))
+	f.Add([]byte(`{"version":"v2","subdomain":"vllm","token":"t","api_keys":["k1"],"host_header":"localhost:8000","response_timeout_sec":120,"max_rps":5,"max_concurrency":8,"max_concurrency_per_ip":2,"allow_paths":["/v1/"],"max_body_bytes":10485760}`))
+	f.Add([]byte(`{"version":"v2","subdomain":"x","token":"","unknown_field":true}`))
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`[]`))
 	f.Add([]byte(``))
-	f.Add([]byte(`{"version":"v1","subdomain":"` + strings.Repeat("a", MaxHandshakeSize) + `"}`))
+	f.Add([]byte(`{"version":"v2","subdomain":"` + strings.Repeat("a", MaxHandshakeSize) + `"}`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		req, err := ReadHandshake(bytes.NewReader(data))
@@ -33,8 +34,8 @@ func FuzzReadHandshake(f *testing.F) {
 // FuzzWriteReadRoundtrip verifies that serialization is symmetrically reversible
 // for all payloads within MaxHandshakeSize and safely rejected when oversized.
 func FuzzWriteReadRoundtrip(f *testing.F) {
-	f.Add("v1", "myapp", "tok", "192.168.1.0/24", "user", "pass")
-	f.Add("v1", "a", "", "", "", "")
+	f.Add("v2", "myapp", "tok", "192.168.1.0/24", "user", "pass")
+	f.Add("v2", "a", "", "", "", "")
 	f.Add("", "", "", "", "", "")
 
 	f.Fuzz(func(t *testing.T, version, sub, tok, cidr, usr, pwd string) {

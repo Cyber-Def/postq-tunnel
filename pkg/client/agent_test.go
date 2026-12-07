@@ -55,6 +55,50 @@ func TestParseFlagSet(t *testing.T) {
 			t.Fatal("expected ShowVersion to be true")
 		}
 	})
+
+	t.Run("AI-ready flags and host-header rewrite", func(t *testing.T) {
+		fs := flag.NewFlagSet("qtun", flag.ContinueOnError)
+		cfg, err := ParseFlagSet(fs, []string{
+			"-sub", "vllm",
+			"-local", "127.0.0.1:8000",
+			"-api-key", "sk-one,sk-two",
+			"-allow-path", "/v1/,/health",
+			"-host-header", "rewrite",
+			"-response-timeout", "3m",
+			"-max-rps", "5.5",
+			"-max-concurrency", "8",
+			"-max-concurrency-per-ip", "2",
+			"-max-body-size", "25MB",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.APIKeys) != 2 || cfg.APIKeys[0] != "sk-one" || cfg.APIKeys[1] != "sk-two" {
+			t.Fatalf("unexpected APIKeys: %v", cfg.APIKeys)
+		}
+		if len(cfg.AllowPaths) != 2 || cfg.AllowPaths[0] != "/v1/" || cfg.AllowPaths[1] != "/health" {
+			t.Fatalf("unexpected AllowPaths: %v", cfg.AllowPaths)
+		}
+		if cfg.HostHeader != "127.0.0.1:8000" {
+			t.Fatalf("expected rewritten host header 127.0.0.1:8000, got %q", cfg.HostHeader)
+		}
+		if cfg.ResponseTimeout != 3*time.Minute {
+			t.Fatalf("unexpected ResponseTimeout: %v", cfg.ResponseTimeout)
+		}
+		if cfg.MaxRPS != 5.5 || cfg.MaxConcurrency != 8 || cfg.MaxConcurrencyPerIP != 2 {
+			t.Fatalf("unexpected rate limits: %+v", cfg)
+		}
+		if cfg.MaxBodyBytes != 25*1024*1024 {
+			t.Fatalf("unexpected MaxBodyBytes: %d", cfg.MaxBodyBytes)
+		}
+	})
+
+	t.Run("auth and api-key are mutually exclusive", func(t *testing.T) {
+		fs := flag.NewFlagSet("qtun", flag.ContinueOnError)
+		if _, err := ParseFlagSet(fs, []string{"-sub", "vllm", "-auth", "u:p", "-api-key", "sk-1"}); err == nil {
+			t.Fatal("expected error when both -auth and -api-key are specified")
+		}
+	})
 }
 
 func TestRunTunnel_RejectedVsNetworkError(t *testing.T) {

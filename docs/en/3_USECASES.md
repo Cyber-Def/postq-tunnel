@@ -1,34 +1,76 @@
 # Common use cases
 
-## 1. Receiving webhooks on local automation tools (n8n, Langflow)
-Suppose you run [n8n](https://n8n.io/) or Langflow on a local Mac Studio and need to receive external webhooks from Stripe or the Telegram Bot API. Exposing the raw dashboard port directly to the internet leaves the admin UI open to public scanners.
+## 1. Self-hosted vLLM / OpenAI-compatible LLM API
+Suppose you run [vLLM](https://docs.vllm.ai/) (or SGLang, `llama-server`, MLX-LM, or Ollama) on a workstation or home GPU server (`127.0.0.1:8000`) and want to use it from Cursor, Continue, n8n, Python scripts, or mobile apps on the road without exposing `/metrics` or letting a leaked key saturate VRAM.
 
-Combine an IP allowlist with Basic Auth at the edge:
+Start `qtun` with Bearer API key auth, `/v1/` path restriction, a generous TTFT timeout, and GPU concurrency caps:
 ```bash
-# Allow UI access only from the corporate VPN, protected by a password:
-./qtun -server yourvps.com:4443 -sub n8n -local localhost:5678 -allow-ip "198.51.100.0/24" -auth "admin:superHardPass"
+export QTUN_TOKEN="replace-with-strong-random-token"
+export QTUN_API_KEY="sk-primary-key,sk-rotation-key"
+
+./qtun \
+  -server tunnels.yourdomain.com:4443 \
+  -sub vllm \
+  -local 127.0.0.1:8000 \
+  -allow-path "/v1/,/health" \
+  -host-header rewrite \
+  -response-timeout 3m \
+  -max-rps 5 \
+  -max-concurrency 8 \
+  -max-concurrency-per-ip 2 \
+  -max-body-size 20MB
 ```
-Requests from outside the CIDR range or without valid credentials are rejected on the VPS before reaching your machine.
+Point any OpenAI-compatible client to `https://vllm.tunnels.yourdomain.com/v1` with `Authorization: Bearer sk-primary-key`. SSE streaming tokens flush immediately while edge auth headers are stripped before reaching vLLM.
 
-## 2. Remote access to a local LLM interface (Open WebUI / OpenClaw)
-If you run Llama 3 locally through Ollama and Open WebUI, you may want to reach it from your phone over cellular data without letting random scanners burn GPU time on your endpoint.
-
-Start the tunnel with Basic Auth enabled:
+## 2. Exposing a local MCP server (Streamable HTTP)
+Modern MCP servers often enforce `Host: localhost` checks for DNS-rebinding protection and require Bearer authentication when accessed remotely:
 ```bash
-./qtun -sub mygpt -local localhost:3000 -auth "aimaster:secureai"
-```
-Opening `https://mygpt.tunnels...` on your phone prompts for credentials at the proxy, while traffic between the proxy and your home machine stays encrypted with post-quantum TLS.
+export QTUN_TOKEN="replace-with-strong-random-token"
+export QTUN_API_KEY="mcp-secret-key"
 
-## 3. Temporary access to an internal database admin UI
-A staging database and its web admin UI (such as pgAdmin or Adminer on `localhost:8081`) often sit behind corporate NAT without a public IP. When an external engineer needs temporary access from home, run `qtun` from a host inside the office network:
-```bash
-./qtun -server tunnels.yourdomain.com:4443 -sub testdb-ui -local localhost:8081 -auth "devops:secret"
+./qtun \
+  -server tunnels.yourdomain.com:4443 \
+  -sub mytools \
+  -local 127.0.0.1:3001 \
+  -allow-path "/mcp" \
+  -host-header rewrite \
+  -response-timeout 5m \
+  -max-concurrency-per-ip 4
 ```
-The engineer opens `https://testdb-ui.tunnels...` in a browser with Basic Auth and PQC transport encryption, and no inbound firewall ports need to be opened on the corporate perimeter.
+Register the remote MCP server in Claude Code:
+```bash
+claude mcp add --transport http mytools https://mytools.tunnels.yourdomain.com/mcp \
+  --header "Authorization: Bearer mcp-secret-key"
+```
 
-## 4. Testing a frontend build on mobile devices
-When working on a React or Vite app on `localhost:5173`, you can test layout and animations on an iPad or phone over 4G without pushing a preview build to Vercel:
+## 3. On-demand phone previews managed by an AI coding agent (`qtun mcp`)
+When `qtun mcp` is configured in Claude Code or Cursor, you can ask: *"Show me a preview of my Vite app on my phone."*
+
+The agent calls `open_tunnel(port=5173, auth_mode="basic", ttl_minutes=30)` and receives a random `https://mcp-xxxxxxxxxxxx.tunnels.yourdomain.com` URL plus a one-time generated username and password. The agent cannot disable authentication, target non-loopback hosts, or exceed the `-max-ttl` set by you, and the tunnel closes automatically when the TTL expires or your coding session ends.
+
+## 4. Receiving webhooks on local automation tools (n8n, Langflow)
+Expose **only** the `/webhook/` path publicly while keeping the admin UI completely unreachable from the internet:
 ```bash
-./qtun -sub preview -local localhost:5173
+export QTUN_TOKEN="replace-with-strong-random-token"
+
+./qtun \
+  -server tunnels.yourdomain.com:4443 \
+  -sub n8n-hooks \
+  -local 127.0.0.1:5678 \
+  -allow-path "/webhook/" \
+  -max-rps 10 \
+  -max-concurrency 16 \
+  -max-body-size 5MB
 ```
-Press `Ctrl+C` when finished; the agent closes the session and the edge server unmounts the route immediately.
+For admin UI access, mount a separate subdomain protected by `-allow-ip` (VPN CIDR) and `-auth`.
+
+## 5. Overnight security & operations review (`insight`)
+Pipe structured JSON logs from your VPS into `qtun insight` on your GPU workstation running vLLM (or use `-no-llm` directly on the VPS):
+```bash
+# With local vLLM (auto-detects served model from /v1/models)
+ssh vps "journalctl -u qtunnel --since '12h ago' -o cat" | \
+  qtun insight -llm-url http://127.0.0.1:8000/v1
+
+# Deterministic summary without an LLM
+qtunnel insight -log-file /var/log/qtunnel.json -metrics-url http://127.0.0.1:9090/metrics -no-llm
+```
