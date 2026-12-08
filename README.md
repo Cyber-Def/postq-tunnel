@@ -3,7 +3,7 @@
 
 [Installation](docs/en/1_INSTALL.md) | [Architecture & Features](docs/en/2_FEATURES.md) | [Use Cases](docs/en/3_USECASES.md) | [Security](SECURITY.md)
 
-`PostQ-Tunnel` is an **AI-ready, quantum-resistant HTTP/HTTPS reverse proxy** for exposing self-hosted LLM servers (**vLLM**, SGLang, llama.cpp, MLX-LM, Ollama), remote **MCP servers**, agent webhooks, and local dev apps to the internet. It compiles into two standalone Go binaries (`qtunnel` for the edge server and `qtun` for the client agent) with no Caddy, OpenSSH, or Python on the host.
+`PostQ-Tunnel` is an **AI-ready, quantum-resistant HTTP/HTTPS reverse proxy** for exposing self-hosted LLM servers (**vLLM**, SGLang, llama.cpp, MLX-LM, Ollama), remote **MCP servers**, agent webhooks, and local dev apps to the internet. It compiles into two standalone Go binaries (`qtunnel` for the edge server and `qtun` for the client agent) with no Caddy, OpenSSH, or Python on the host. 
 
 ## Overview
 
