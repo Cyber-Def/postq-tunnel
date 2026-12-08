@@ -1,13 +1,9 @@
 version: 2
 project_name: postq-tunnel
 
-before:
-  hooks:
-    - go mod tidy
-
 builds:
   - id: qtun
-    main: ./cmd/qtun/main.go
+    main: ./cmd/qtun
     binary: qtun
     flags:
       - -trimpath
@@ -26,7 +22,7 @@ builds:
       - arm64
 
   - id: qtunnel
-    main: ./cmd/server/main.go
+    main: ./cmd/qtunnel
     binary: qtunnel
     flags:
       - -trimpath
@@ -67,8 +63,19 @@ signs:
       - '${artifact}'
       - '--yes'
 
+release:
+  name_template: '{{ .Tag }}'
+  # Keep the release as a draft while artifacts upload; release.yml publishes it atomically
+  # after GoReleaser (and optional Docker publishing) succeed.
+  draft: true
+  use_existing_draft: true
+  # Preserve release-please's generated release notes when a draft already exists;
+  # populate from GoReleaser's changelog on manual tag pushes.
+  mode: keep-existing
+  replace_existing_artifacts: true
+
 snapshot:
-  name_template: "{{ incpatch .Version }}-next"
+  version_template: '{{ incpatch .Version }}-next'
 
 changelog:
   sort: asc
@@ -76,3 +83,4 @@ changelog:
     exclude:
       - '^docs:'
       - '^test:'
+      - '^chore\(deps\):'

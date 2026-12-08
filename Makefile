@@ -1,43 +1,20 @@
-OS := $(shell uname)
-
 # Path to Go compiler (can be overridden)
 GO ?= go
 GOPATH_BIN := $(shell $(GO) env GOPATH)/bin
 
-# Version info injection
-VERSION := $(shell cat VERSION 2>/dev/null || echo dev)
-BUILD_TIME := $(shell date -u '+%Y-%m-%d_%H:%M:%S')
-LDFLAGS := -s -w -X 'github.com/Cyber-Def/postq-tunnel/internal/version.Version=$(VERSION)' -X 'github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime=$(BUILD_TIME)'
+BIN_DIR := bin
 
-BINARY_CLIENT := release/qtun
-BINARY_SERVER := release/qtunnel
+.PHONY: all build release clean rebuild check-go test vet fuzz lint vuln fmt e2e ci install-hooks
 
-GO_SOURCES := $(shell find ./cmd ./internal ./pkg -name '*.go' -type f) go.mod go.sum VERSION
+all: check-go build
 
-.PHONY: all release clean rebuild check-go test vet fuzz lint vuln fmt e2e ci install-hooks
+# Build both binaries (qtun and qtunnel) into bin/ with embedded VCS build info
+build: check-go
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -trimpath -ldflags="-s -w" -o $(BIN_DIR)/ ./cmd/...
 
-all: check-go release
-
-# Main target – builds both binaries
-release: $(BINARY_CLIENT) $(BINARY_SERVER)
-
-# Build client binary
-$(BINARY_CLIENT): $(GO_SOURCES)
-	@mkdir -p release
-	GOOS=$$( $(GO) env GOOS ) GOARCH=$$( $(GO) env GOARCH ) \
-	    $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(BINARY_CLIENT) ./cmd/qtun/main.go
-ifeq ($(OS),Darwin)
-	codesign -s - -f $(BINARY_CLIENT)
-endif
-
-# Build server binary
-$(BINARY_SERVER): $(GO_SOURCES)
-	@mkdir -p release
-	GOOS=$$( $(GO) env GOOS ) GOARCH=$$( $(GO) env GOARCH ) \
-	    $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(BINARY_SERVER) ./cmd/server/main.go
-ifeq ($(OS),Darwin)
-	codesign -s - -f $(BINARY_SERVER)
-endif
+# Alias kept for backwards compatibility
+release: build
 
 # Run go vet
 vet: check-go
@@ -83,9 +60,9 @@ install-hooks:
 
 # Clean generated files
 clean:
-	@rm -rf release bin
+	@rm -rf $(BIN_DIR) dist release
 
-rebuild: clean release
+rebuild: clean build
 
 check-go:
 	@command -v $(GO) >/dev/null 2>&1 || { echo "Error: Go compiler not found. Install with 'brew install go' or set GO variable."; exit 1; }

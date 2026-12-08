@@ -5,6 +5,16 @@ on:
     branches: [ "main", "master" ]
   pull_request:
     branches: [ "main", "master" ]
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Optional Git ref (tag, branch, or SHA) to check out'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -12,11 +22,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.26.x'
+          go-version-file: go.mod
           check-latest: true
 
       - name: Display Go version
@@ -60,8 +72,8 @@ jobs:
 
       - name: Build Agent (qtun) and Server (qtunnel)
         run: |
-          go build -v -o qtun ./cmd/qtun/main.go
-          go build -v -o qtunnel ./cmd/server/main.go
+          mkdir -p bin
+          go build -v -trimpath -o bin/ ./cmd/...
 
       - name: Run E2E Test
         run: ./scripts/e2e_test.sh

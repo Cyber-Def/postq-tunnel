@@ -232,7 +232,7 @@ func TestEndToEndProxyWithMiddlewareAndGracefulShutdown(t *testing.T) {
 	defer authLimiter.Close()
 	authenticator := NewTokenAuthenticator("integration-secret", false)
 
-	// Minimal control plane accept loop mirroring cmd/server/main.go.
+	// Minimal control plane accept loop mirroring cmd/qtunnel/main.go.
 	go func() {
 		for {
 			c, err := pqcLn.Accept()

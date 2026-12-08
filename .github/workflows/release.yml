@@ -1,27 +1,99 @@
 name: Release
+
+# Supports two release modes (never publishes on regular pushes to main):
+#   1. Automated PR flow (release-please): pushes to main maintain a single Release PR;
+#      merging that PR creates a tag + draft release and triggers verification & artifacts.
+#   2. Manual tag flow: pushing any semver tag matching 'v*' (e.g. git push origin v0.1.0)
+#      skips release-please and runs verification & artifacts directly.
 on:
   push:
+    branches:
+      - main
     tags:
-      - '*'
+      - 'v*'
 
 permissions:
-  contents: write    # required for creating GitHub releases
-  id-token: write    # required for cosign keyless signing
-  packages: write    # required for publishing packages (like docker images, if later)
+  contents: read
 
 jobs:
-  goreleaser:
+  # Mode 1: Maintain the Release PR on pushes to main; create tag + draft release on PR merge.
+  release-please:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - name: Checkout
+      - name: Run Release Please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # Resolve the target tag for both Mode 1 (release-please) and Mode 2 (manual v* tag).
+  prepare:
+    needs: [release-please]
+    if: >-
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (startsWith(github.ref, 'refs/tags/v') || needs.release-please.outputs.release_created == 'true')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          EVENT_REF: ${{ github.ref }}
+          EVENT_TAG: ${{ github.ref_name }}
+          RP_TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          if [[ "$EVENT_REF" == refs/tags/v* ]]; then
+            TAG="$EVENT_TAG"
+          else
+            TAG="$RP_TAG"
+          fi
+          if [[ -z "$TAG" ]]; then
+            echo "::error::Could not determine release tag"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  # CI gate: run the full CI suite on the exact release tag before building or publishing artifacts.
+  verify:
+    needs: [prepare]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.tag }}
+
+  # Cross-compile qtun + qtunnel, generate checksums, sign with Cosign, attach to draft release.
+  goreleaser:
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout tag
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0 # needed for capturing tags and changelog
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.26.x'
+          go-version-file: go.mod
           check-latest: true
 
       - name: Install Cosign
@@ -35,3 +107,86 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Opt-in multi-arch Docker image publishing to GHCR.
+  # Disabled by default; set repository variable PUBLISH_DOCKER=true to enable.
+  docker:
+    needs: [prepare, verify]
+    if: vars.PUBLISH_DOCKER == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
+            type=raw,value=latest,enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+
+      - name: Build and push multi-arch image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            BUILD_TIME=${{ github.event.head_commit.timestamp }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.2
+
+      - name: Sign container image digest
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          IMAGE_LOWER="$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          cosign sign --yes "${IMAGE_LOWER}@${DIGEST}"
+
+  # Atomically publish the draft GitHub Release only after GoReleaser (and optional Docker push) succeed.
+  publish:
+    needs: [prepare, goreleaser, docker]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.goreleaser.result == 'success' &&
+      (needs.docker.result == 'success' || needs.docker.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false

@@ -9,12 +9,11 @@
 PostQ-Tunnel compiles into two standalone Go binaries with no external runtime dependencies. From the project root, run:
 
 ```bash
-# Build both binaries with version metadata
-make release
+# Build both binaries into bin/ (qtun and qtunnel)
+make build
 
-# Or build directly
-go build -o qtunnel ./cmd/server/main.go
-go build -o qtun ./cmd/qtun/main.go
+# Or build directly with Go
+go build -o bin/ ./cmd/...
 ```
 
 Note: The official Go MCP SDK is linked only into `qtun` (for `qtun mcp`). The edge server binary `qtunnel` stays minimal and does not import it.

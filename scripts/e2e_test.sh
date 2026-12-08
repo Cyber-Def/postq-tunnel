@@ -52,8 +52,7 @@ wait_for_url() {
 
 echo "[1/8] Building binaries..."
 mkdir -p bin
-go build -o bin/qtunnel ./cmd/server/main.go
-go build -o bin/qtun ./cmd/qtun/main.go
+go build -o bin/ ./cmd/...
 
 echo "[2/8] Starting dummy backend service on port ${BACKEND_PORT}..."
 echo "E2E_SUCCESS_PAYLOAD" > "${TEST_DIR}/index.html"

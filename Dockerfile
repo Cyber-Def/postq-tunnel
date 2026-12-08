@@ -1,6 +1,8 @@
-# Stage 1: Build — uses full Go toolchain, produces statically linked binaries
-FROM golang:1.26-alpine AS builder
+# Stage 1: Build — runs natively on BUILDPLATFORM for fast multi-arch cross-compilation (no QEMU)
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
+ARG TARGETOS=linux
+ARG TARGETARCH
 ARG VERSION=dev
 ARG BUILD_TIME=unknown
 
@@ -15,16 +17,11 @@ COPY . .
 # Prepare writable certificate storage directory for UID 65534 (CertMagic / XDG_DATA_HOME)
 RUN mkdir -p /data && chown 65534:65534 /data
 
-# Build two statically linked binaries with version metadata and trimmed build paths
-RUN CGO_ENABLED=0 GOOS=linux go build \
+# Build both statically linked binaries (qtun and qtunnel) in a single pass
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
     -ldflags="-s -w -X 'github.com/Cyber-Def/postq-tunnel/internal/version.Version=${VERSION}' -X 'github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime=${BUILD_TIME}'" \
-    -o /build/qtunnel ./cmd/server/main.go
-
-RUN CGO_ENABLED=0 GOOS=linux go build \
-    -trimpath \
-    -ldflags="-s -w -X 'github.com/Cyber-Def/postq-tunnel/internal/version.Version=${VERSION}' -X 'github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime=${BUILD_TIME}'" \
-    -o /build/qtun ./cmd/qtun/main.go
+    -o /out/ ./cmd/...
 
 # Stage 2: Runtime — minimal scratch image, no OS, no shell, minimal attack surface
 FROM scratch
@@ -37,9 +34,8 @@ COPY --from=builder --chown=65534:65534 /data /data
 ENV HOME=/data
 ENV XDG_DATA_HOME=/data
 
-# Copy both binaries
-COPY --from=builder /build/qtunnel /qtunnel
-COPY --from=builder /build/qtun /qtun
+# Copy both binaries (/qtun and /qtunnel)
+COPY --from=builder /out/ /
 
 # Run as non-root (UID 65534 = nobody).
 # Note: in production HTTPS mode (:80/:443), grant CAP_NET_BIND_SERVICE in Compose/Kubernetes.

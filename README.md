@@ -90,12 +90,11 @@ graph LR
 ### Build from source
 
 ```bash
-# Build both binaries with embedded version info
-make release
+# Build both binaries into bin/ (qtun and qtunnel)
+make build
 
-# Or build directly
-go build -o qtun ./cmd/qtun/main.go
-go build -o qtunnel ./cmd/server/main.go
+# Or build directly with Go
+go build -o bin/ ./cmd/...
 ```
 
 ### Docker quick start

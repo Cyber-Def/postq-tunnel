@@ -1,6 +1,9 @@
-# Compiled binaries
-qtun
-qtunnel
+# Compiled binaries (anchored to repo root so cmd/qtun and cmd/qtunnel are never ignored)
+/qtun
+/qtunnel
+/bin/
+/dist/
+/release/
 *.exe
 *.exe~
 *.dll
@@ -28,8 +31,6 @@ vendor/
 *.swp
 *.swo
 *~
-
-release/*
 
 tasks/
 tasks/*
