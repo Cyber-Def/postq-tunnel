@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.0.0](https://github.com/Cyber-Def/postq-tunnel/compare/v1.0.0...v2.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* Handshake protocol bumped from v2 to v3 (adds Workload Authorization Grant edge policies with strict unknown-field rejection), minimum Go version raised to 1.27 (native crypto/mldsa), and Go module path updated to github.com/Cyber-Def/postq-tunnel/v2. Upgrade both qtunnel and qtun together.
+
+### Features
+
+* add Workload Authorization Grant (WAG) and PQC MCP gateway support ([11066c1](https://github.com/Cyber-Def/postq-tunnel/commit/11066c1b6b413c43a3a60f021ba3e7d432121994))
+* migrate Go module to v2 for Protocol v3 and WAG support ([9c935b3](https://github.com/Cyber-Def/postq-tunnel/commit/9c935b3e48dc15ca4eeb8de48ce689f32541a000))
+
 ## 1.0.0 (2026-12-08)
 
 
