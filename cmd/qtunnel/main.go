@@ -45,6 +45,7 @@ type serverConfig struct {
 	TLSCertFile          string
 	TLSKeyFile           string
 	TrustedProxies       string
+	WAGConfigFile        string
 	MaxResponseTimeout   time.Duration
 	AllowUnauthenticated bool
 }
@@ -83,6 +84,7 @@ func parseServerFlags() serverConfig {
 	flag.StringVar(&cfg.TLSCertFile, "tls-cert", os.Getenv("QTUN_TLS_CERT"), "Optional TLS certificate PEM file for the PQC control plane")
 	flag.StringVar(&cfg.TLSKeyFile, "tls-key", os.Getenv("QTUN_TLS_KEY"), "Optional TLS private key PEM file for the PQC control plane")
 	flag.StringVar(&cfg.TrustedProxies, "trusted-proxies", os.Getenv("QTUN_TRUSTED_PROXIES"), "Comma-separated trusted reverse proxy CIDRs for X-Forwarded-For")
+	flag.StringVar(&cfg.WAGConfigFile, "wag-config", os.Getenv("QTUN_WAG_CONFIG"), "Path to Workload Authorization Grant (WAG) JSON config file (env: QTUN_WAG_CONFIG)")
 	flag.DurationVar(&cfg.MaxResponseTimeout, "max-response-timeout", envDurationOrDefault("QTUN_MAX_RESPONSE_TIMEOUT", server.DefaultMaxResponseTimeout), "Maximum per-tunnel upstream response header timeout allowed by agents (env: QTUN_MAX_RESPONSE_TIMEOUT)")
 	flag.BoolVar(&cfg.AllowUnauthenticated, "allow-unauthenticated", envBool("QTUN_ALLOW_UNAUTHENTICATED"), "Allow agents to connect without QTUN_TOKEN (unsafe in production)")
 	flag.Parse()
@@ -158,6 +160,23 @@ func main() {
 		}
 	}
 
+	var wagMgr *server.WAGManager
+	if cfg.WAGConfigFile != "" {
+		wagCfg, err := server.LoadWAGConfigFile(cfg.WAGConfigFile)
+		if err != nil {
+			logger.Fatal("Invalid QTUN_WAG_CONFIG file", "path", cfg.WAGConfigFile, "error", err)
+		}
+		wagMgr, err = server.NewWAGManager(wagCfg)
+		if err != nil {
+			logger.Fatal("Failed to initialize WAG manager", "error", err)
+		}
+		slog.Info("Workload Authorization Grant (WAG) edge gateway enabled",
+			"profiles", wagMgr.ProfileNames(),
+			"signing_alg", string(wagMgr.SigningAlgorithm()),
+			"signing_pqc", wagMgr.SigningAlgorithm().IsPQC(),
+		)
+	}
+
 	registry := server.NewRegistry()
 	authLimiter := ratelimit.NewAuthFailLimiter()
 	defer authLimiter.Close()
@@ -166,6 +185,7 @@ func main() {
 		BaseDomain:     cfg.Domain,
 		TrustedProxies: trustedProxies,
 		AuthLimiter:    authLimiter,
+		WAGManager:     wagMgr,
 	})
 
 	// Graceful shutdown context.
@@ -224,7 +244,7 @@ func main() {
 
 	// 4. Start the PQC control plane for connecting agents.
 	pqcReady := make(chan struct{})
-	go startPQCListener(ctx, cfg.PQCAddr, pqcTLSConfig, registry, authenticator, cfg.Domain, cfg.MaxResponseTimeout, pqcReady)
+	go startPQCListener(ctx, cfg.PQCAddr, pqcTLSConfig, registry, authenticator, cfg.Domain, cfg.MaxResponseTimeout, wagMgr, pqcReady)
 
 	select {
 	case <-pqcReady:
@@ -350,6 +370,7 @@ func startPQCListener(
 	authenticator core.Authenticator,
 	baseDomain string,
 	maxResponseTimeout time.Duration,
+	wagMgr *server.WAGManager,
 	ready chan<- struct{},
 ) {
 	l, err := tunnel.ListenPQCWithConfig(addr, tlsCfg)
@@ -389,7 +410,7 @@ func startPQCListener(
 		case handshakeSem <- struct{}{}:
 			go func(c net.Conn) {
 				defer func() { <-handshakeSem }()
-				handleAgentConnection(ctx, c, registry, authenticator, baseDomain, maxResponseTimeout)
+				handleAgentConnection(ctx, c, registry, authenticator, baseDomain, maxResponseTimeout, wagMgr)
 			}(conn)
 		default:
 			metrics.AddNetError()
@@ -405,6 +426,7 @@ func handleAgentConnection(
 	authenticator core.Authenticator,
 	baseDomain string,
 	maxResponseTimeout time.Duration,
+	wagMgr *server.WAGManager,
 ) {
 	start := time.Now()
 	remoteIP := conn.RemoteAddr().String()
@@ -484,7 +506,7 @@ func handleAgentConnection(
 		return
 	}
 
-	policy, err := server.BuildPolicy(req, maxResponseTimeout)
+	policy, err := server.BuildPolicyWithWAG(req, maxResponseTimeout, wagMgr)
 	if err != nil {
 		_ = core.WriteHandshakeResp(stream, core.HandshakeResp{Success: false, Error: err.Error()})
 		_ = session.Close()
@@ -519,6 +541,7 @@ func handleAgentConnection(
 		"subdomain", subdomain,
 		"active_tunnels", registry.TunnelCount(),
 		"auth_mode", server.AuthModeLabel(policy),
+		"wag_profile", policy.WAGProfile,
 		"ip_whitelist_rules", len(policy.AllowCIDRs),
 		"allow_paths", len(policy.AllowPaths),
 		"host_rewrite", policy.HostHeader != "",

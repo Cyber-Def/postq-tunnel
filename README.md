@@ -7,13 +7,14 @@
 
 ## Overview
 
-The control channel between the agent and the server requires `X25519MLKEM768` over TLS 1.3 (Go 1.24+) without classical curve fallback or session ticket resumption (`SessionTicketsDisabled: true`). This protects recorded traffic against Store-Now-Decrypt-Later decryption and blocks active curve-downgrade attempts.
+The control channel between the agent and the server requires `X25519MLKEM768` over TLS 1.3 (Go 1.27+) without classical curve fallback or session ticket resumption (`SessionTicketsDisabled: true`). This protects recorded traffic against Store-Now-Decrypt-Later decryption and blocks active curve-downgrade attempts.
 
 Concurrent HTTP, SSE, and WebSocket requests travel over one persistent connection through Yamux stream multiplexing with immediate flushing (`FlushInterval: -1`) for zero-latency LLM token streaming and MCP Streamable HTTP. Each tunnel enforces its own access and resource policies at the edge before traffic reaches the agent:
-- **Control-plane auth**: Agents authenticate with a shared token (`QTUN_TOKEN`) using protocol `v2` with strict unknown-field rejection (`DisallowUnknownFields`).
-- **API Key & Basic Auth**: Protect OpenAI-compatible inference endpoints and remote MCP servers with Bearer / `X-API-Key` authentication (`-api-key` / `QTUN_API_KEY`, supporting multiple keys for rotation) or browser UIs with Basic Auth (`-auth` / `QTUN_AUTH`). Both share sliding-window brute-force lockout and strip edge credentials before forwarding upstream.
+- **Control-plane auth**: Agents authenticate with a shared token (`QTUN_TOKEN`) using protocol `v3` with strict unknown-field rejection (`DisallowUnknownFields`).
+- **Workload Authorization Grant (WAG) & PQC MCP Gateway**: Powered by [`github.com/Cyber-Def/go-wag`](https://github.com/Cyber-Def/go-wag), `qtunnel` can act as an edge OAuth/WAG gateway (`-wag-config` / `QTUN_WAG_CONFIG` on the server; `-wag-profile` / `-wag-scopes` on `qtun`) for remote MCP servers and AI APIs. Supports both **two-step OAuth/WAG** (built-in RFC 9728 / RFC 8414 discovery + RFC 7523 `/oauth/token` minting post-quantum **ML-DSA-65** RFC 9068 `at+jwt` tokens for Claude Managed Agents) and **direct-bearer** (`claude_tag`) verification, with mandatory shared-issuer tenant isolation, single-use `jti` replay protection, per-agent `wag_principal` telemetry, and automatic stripping of external `Authorization` and spoofed `X-QTUN-Agent-*` headers.
+- **API Key & Basic Auth**: Protect OpenAI-compatible inference endpoints and remote MCP servers with Bearer / `X-API-Key` authentication (`-api-key` / `QTUN_API_KEY`, supporting multiple keys for rotation) or browser UIs with Basic Auth (`-auth` / `QTUN_AUTH`). All auth modes are mutually exclusive per tunnel, share sliding-window brute-force lockout, and strip edge credentials before forwarding upstream.
 - **GPU & endpoint protection**: Per-tunnel IP/CIDR allowlists (`-allow-ip`), URL path prefix allowlists (`-allow-path`, e.g., `/v1/` or `/mcp`), Host header rewriting (`-host-header rewrite`), custom response header timeouts (`-response-timeout` returning `504` on timeout without aborting active streams), per-IP RPS caps (`-max-rps`), global/per-IP active concurrency caps (`-max-concurrency`, `-max-concurrency-per-ip`), and request body size limits (`-max-body-size`).
-- **Agent-managed ephemeral tunnels (`qtun mcp`)**: Built-in stdio MCP server letting coding agents (Claude Code, Cursor, Codex) open temporary localhost tunnels under hardcoded Go invariants (loopback port only, random subdomain, mandatory generated credentials, strict TTL, and max-tunnel caps). The `qtunnel` server binary never imports the MCP SDK.
+- **Agent-managed ephemeral tunnels (`qtun mcp`)**: Built-in stdio MCP server letting coding agents (Claude Code, Cursor, Codex) open temporary localhost tunnels under hardcoded Go invariants (loopback port only, random subdomain, mandatory generated credentials or operator-allowlisted `-wag-profiles`, strict TTL, and max-tunnel caps). The `qtunnel` server binary never imports the MCP SDK.
 - **Offline ops analysis (`qtun insight` / `qtunnel insight`)**: Two-stage security & ops analyzer that deterministically aggregates structured JSON logs + `/metrics` (stripping attacker-controlled free text to block prompt injection) and optionally generates a read-only narrative report via any local OpenAI-compatible `/v1/chat/completions` server (vLLM, llama.cpp, SGLang, Ollama `/v1`).
 
 In production, CertMagic obtains Let's Encrypt certificates on demand only for registered subdomains and reuses the managed certificate on the `:4443` control plane. Prometheus `/metrics`, `/healthz`, and `/readyz` endpoints listen on `127.0.0.1:9090` by default.
@@ -30,7 +31,7 @@ sequenceDiagram
     participant Local as 💻 Local Service (vLLM / MCP / App)
 
     Agent->>Edge: Strict PQC TLS 1.3 Dial :4443 (X25519MLKEM768 + Cert Verification)
-    Agent->>Edge: Yamux Handshake v2 (token, subdomain, auth, allow_paths, host_header, limits, timeout)
+    Agent->>Edge: Yamux Handshake v3 (token, subdomain, auth/wag_profile, allow_paths, host_header, limits, timeout)
     Edge-->>Agent: Handshake OK → subdomain, transport & edge policy registered
 
     Client->>Edge: HTTPS Request (Host: llm.domain.com, Authorization: Bearer ...)
@@ -77,7 +78,7 @@ graph TB
 graph LR
     C[Agent Connection] --> RL[Per-IP Token Bucket<br/>10 handshakes/s + cap 64]
     RL --> TLS[Strict TLS 1.3<br/>X25519MLKEM768 Only]
-    TLS --> PV[Protocol v2<br/>Strict Unknown-Field Rejection]
+    TLS --> PV[Protocol v3<br/>Strict Unknown-Field Rejection]
     PV --> AUTH[Token Auth<br/>Constant-Time]
     AUTH --> SUB[Subdomain & Policy<br/>Validation]
     SUB --> CAP[Tunnel Cap<br/>max 100]
@@ -149,9 +150,28 @@ export QTUN_API_KEY="sk-live-primary-key,sk-live-rotation-key"
 
 Point any OpenAI-compatible client (Cursor, Continue, n8n OpenAI node, Python `openai` SDK, mobile apps) to `https://vllm.tunnels.yourdomain.com/v1` with `Authorization: Bearer sk-live-primary-key` (or `X-API-Key`). The same command works with SGLang, `llama-server` (llama.cpp), MLX-LM, or Ollama (`-local 127.0.0.1:11434`).
 
-### 2. Expose a local MCP server (Streamable HTTP)
+### 2. Expose a local MCP server (Streamable HTTP) with WAG or API Key auth
 
-Local MCP SDK servers enforce DNS-rebinding `Host` header checks and Bearer auth:
+Local MCP SDK servers enforce DNS-rebinding `Host` header checks and require remote authentication. Instead of sharing a static API key across all AI agents, configure trusted Workload Identity Provider profiles once on `qtunnel` (`-wag-config deploy/wag.example.json` / `QTUN_WAG_CONFIG`) and let `qtunnel` handle RFC 9728 / RFC 8414 discovery, RFC 7523 WAG verification, and post-quantum **ML-DSA-65** `at+jwt` access tokens at the edge:
+
+```bash
+export QTUN_TOKEN="replace-with-strong-random-token"
+
+./qtun \
+  -server tunnels.yourdomain.com:4443 \
+  -sub mytools \
+  -local 127.0.0.1:3001 \
+  -wag-profile anthropic \
+  -wag-scopes "mcp:read,tools:execute" \
+  -allow-path "/mcp" \
+  -host-header rewrite \
+  -response-timeout 5m \
+  -max-concurrency-per-ip 4
+```
+
+WAG-capable MCP clients (e.g. Claude Managed Agents) automatically discover `https://mytools.tunnels.yourdomain.com/.well-known/oauth-protected-resource/mcp`, exchange their short-lived WAG at `/oauth/token` for an `ML-DSA-65` access token, and reach your local MCP server with `Authorization` stripped and verified `X-QTUN-Agent-Principal` / `X-QTUN-Agent-Scopes` headers injected.
+
+For simpler static-token MCP clients, `-api-key` (`QTUN_API_KEY`) continues to work:
 
 ```bash
 export QTUN_TOKEN="replace-with-strong-random-token"
@@ -234,8 +254,8 @@ See [SECURITY.md](SECURITY.md) for the threat model, accepted risks, and vulnera
 |---|---|
 | Transport | TLS 1.3 with `X25519MLKEM768` only (no classical fallback, no session tickets) and server certificate verification by default |
 | Agent auth | Constant-time token verification (`QTUN_TOKEN` required in production) |
-| Handshake | Protocol `v2`, 4KB payload cap, and strict `DisallowUnknownFields()` fail-closed parsing |
+| Handshake | Protocol `v3`, 8KB payload cap, and strict `DisallowUnknownFields()` fail-closed parsing |
 | Connection | Bounded per-IP token-bucket rate limit (10/s), 64 max concurrent handshakes, 100 max tunnels, 256 max streams per tunnel |
-| Edge policy | IP/CIDR allowlist, per-IP RPS & global/per-IP concurrency caps, Basic Auth / multi-key Bearer & `X-API-Key` auth (with credential stripping and 20-fail/30s lockout), path prefix allowlist (traversal-safe), Host rewriting, body size cap, per-tunnel response timeout (`504`) |
-| Agent MCP (`qtun mcp`) | Loopback-only numeric port targeting, mandatory random credentials & subdomains, hard TTL & max-tunnel caps, logs isolated to `stderr`, zero MCP SDK in `qtunnel` |
+| Edge policy | IP/CIDR allowlist, per-IP RPS & global/per-IP concurrency caps, **Workload Authorization Grant (WAG)** (`as` mode minting RFC 9964 `ML-DSA-65` `at+jwt` + `direct` `claude_tag` mode, tenant isolation, single-use `jti` replay protection, DNS-pinning SSRF guard) or Basic Auth / multi-key Bearer & `X-API-Key` auth (with credential & spoofed header stripping and 20-fail/30s lockout), path prefix allowlist (traversal-safe), Host rewriting, body size cap, per-tunnel response timeout (`504`) |
+| Agent MCP (`qtun mcp`) | Loopback-only numeric port targeting, mandatory random credentials or operator-allowlisted `-wag-profiles`, random subdomains, hard TTL & max-tunnel caps, logs isolated to `stderr`, zero MCP SDK in `qtunnel` |
 | Ops analysis (`insight`) | Deterministic log sanitization before LLM synthesis, read-only zero-tool completions, loopback LLM guard by default |

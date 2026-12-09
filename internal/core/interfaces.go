@@ -14,6 +14,9 @@ type TunnelPolicy struct {
 	BasicAuthUsr        string
 	BasicAuthPwd        string
 	APIKeys             [][]byte
+	WAGProfile          string
+	WAGScopes           []string
+	WAGRegistrationID   string // Assigned by the registry for each WAG tunnel registration.
 	AllowPaths          []string
 	HostHeader          string
 	ResponseTimeout     time.Duration

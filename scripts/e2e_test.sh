@@ -18,12 +18,13 @@ AGENT_PID=""
 AGENT_AUTH_PID=""
 AGENT_WL_PID=""
 AGENT_AI_PID=""
+AGENT_WAG_PID=""
 SERVER_PID=""
 HTTP_PID=""
 
 cleanup() {
     echo "Cleaning up processes..."
-    for pid in "$AGENT_PID" "$AGENT_AUTH_PID" "$AGENT_WL_PID" "$AGENT_AI_PID" "$SERVER_PID" "$HTTP_PID"; do
+    for pid in "$AGENT_PID" "$AGENT_AUTH_PID" "$AGENT_WL_PID" "$AGENT_AI_PID" "$AGENT_WAG_PID" "$SERVER_PID" "$HTTP_PID"; do
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -62,12 +63,36 @@ python3 -m http.server "$BACKEND_PORT" -b 127.0.0.1 -d "$TEST_DIR" >/dev/null 2>
 HTTP_PID=$!
 wait_for_url "http://127.0.0.1:${BACKEND_PORT}/"
 
-echo "[3/8] Starting Edge Server (qtunnel) with token auth..."
+echo "[3/8] Starting Edge Server (qtunnel) with token auth and WAG config..."
+WAG_CFG="${TEST_DIR}/wag.json"
+cat >"$WAG_CFG" <<'EOF'
+{
+  "signing_algorithm": "ML-DSA-65",
+  "access_token_ttl": "5m",
+  "allow_insecure_localhost": true,
+  "profiles": {
+    "anthropic": {
+      "mode": "as",
+      "providers": [
+        {
+          "id": "anthropic-e2e",
+          "issuer": "https://identity.anthropic.com/agents",
+          "tenant_claim_name": "tenant",
+          "tenant_claim_value": "org_e2e"
+        }
+      ],
+      "allowed_scopes": ["mcp:read"],
+      "default_scopes": ["mcp:read"]
+    }
+  }
+}
+EOF
 SERVER_LOG="${TEST_DIR}/qtunnel.json.log"
 QTUN_TOKEN="$TEST_TOKEN" ./bin/qtunnel \
     -http-addr "127.0.0.1:${HTTP_PORT}" \
     -pqc-addr "127.0.0.1:${PQC_PORT}" \
-    -metrics-addr "127.0.0.1:${METRICS_PORT}" >"$SERVER_LOG" 2>&1 &
+    -metrics-addr "127.0.0.1:${METRICS_PORT}" \
+    -wag-config "$WAG_CFG" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 wait_for_url "http://127.0.0.1:${METRICS_PORT}/readyz"
 
@@ -80,7 +105,7 @@ if ./bin/qtun -server "127.0.0.1:${PQC_PORT}" -sub badtok -local "127.0.0.1:${BA
     exit 1
 fi
 
-echo "[5/8] Starting authenticated agents (plain, basic-auth, ip-whitelist, ai-vllm)..."
+echo "[5/8] Starting authenticated agents (plain, basic-auth, ip-whitelist, ai-vllm, wag-mcp)..."
 QTUN_TOKEN="$TEST_TOKEN" ./bin/qtun -server "127.0.0.1:${PQC_PORT}" -sub e2e -local "127.0.0.1:${BACKEND_PORT}" -insecure &
 AGENT_PID=$!
 
@@ -103,9 +128,20 @@ QTUN_TOKEN="$TEST_TOKEN" QTUN_API_KEY="sk-e2e-primary,sk-e2e-backup" ./bin/qtun 
     -insecure &
 AGENT_AI_PID=$!
 
-# Wait until all 4 tunnels are mounted
+QTUN_TOKEN="$TEST_TOKEN" ./bin/qtun \
+    -server "127.0.0.1:${PQC_PORT}" \
+    -sub mcpwag \
+    -local "127.0.0.1:${BACKEND_PORT}" \
+    -wag-profile anthropic \
+    -wag-scopes "mcp:read" \
+    -allow-path "/mcp" \
+    -host-header rewrite \
+    -insecure &
+AGENT_WAG_PID=$!
+
+# Wait until all 5 tunnels are mounted
 for ((i = 1; i <= 30; i++)); do
-    if curl_local -s "http://127.0.0.1:${METRICS_PORT}/metrics" | grep -q "^qtun_active_tunnels 4$"; then
+    if curl_local -s "http://127.0.0.1:${METRICS_PORT}/metrics" | grep -q "^qtun_active_tunnels 5$"; then
         break
     fi
     sleep 0.2
@@ -147,6 +183,20 @@ CODE_WL_SPOOF=$(curl_local -s -o /dev/null -w "%{http_code}" \
     -H "X-Forwarded-For: 198.51.100.42" \
     "http://127.0.0.1:${HTTP_PORT}/")
 [ "$CODE_WL_SPOOF" = "403" ]
+
+# WAG edge MCP gateway: PRM, AS metadata, ML-DSA-65 AKP JWKS, and 401 challenge on /mcp
+PRM_BODY=$(curl_local -s -f -H "Host: mcpwag.localhost" "http://127.0.0.1:${HTTP_PORT}/.well-known/oauth-protected-resource/mcp")
+echo "$PRM_BODY" | grep -q "urn:ietf:params:oauth:grant-profile:wag"
+
+AS_BODY=$(curl_local -s -f -H "Host: mcpwag.localhost" "http://127.0.0.1:${HTTP_PORT}/.well-known/oauth-authorization-server")
+echo "$AS_BODY" | grep -q "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+JWKS_BODY=$(curl_local -s -f -H "Host: mcpwag.localhost" "http://127.0.0.1:${HTTP_PORT}/.well-known/jwks.json")
+echo "$JWKS_BODY" | grep -q '"kty":"AKP"'
+echo "$JWKS_BODY" | grep -q '"alg":"ML-DSA-65"'
+
+CODE_WAG_NO_AUTH=$(curl_local -s -o /dev/null -w "%{http_code}" -H "Host: mcpwag.localhost" "http://127.0.0.1:${HTTP_PORT}/mcp")
+[ "$CODE_WAG_NO_AUTH" = "401" ]
 
 # Unknown subdomain -> 404
 CODE_UNKNOWN=$(curl_local -s -o /dev/null -w "%{http_code}" -H "Host: missing.localhost" "http://127.0.0.1:${HTTP_PORT}/")

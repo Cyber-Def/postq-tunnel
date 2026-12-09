@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	wag "github.com/Cyber-Def/go-wag"
 	"github.com/Cyber-Def/postq-tunnel/internal/core"
 	"github.com/Cyber-Def/postq-tunnel/internal/server"
 	"github.com/Cyber-Def/postq-tunnel/pkg/ratelimit"
@@ -416,4 +417,137 @@ func TestTunnelManager_TTLAutoExpiryAndPortRanges(t *testing.T) {
 	}
 	t.Fatalf("expected tunnel %s to auto-expire after 250ms TTL (active=%d, serverHas=%v)",
 		res.ID, len(mgr.List()), reg.HasTunnel(res.ID))
+}
+
+func TestMCPServer_WAGAuthModePolicyBoundaries(t *testing.T) {
+	// Operator configures a WAG-enabled edge server.
+	widpKP, err := wag.GenerateKeyPair(wag.AlgES256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wagMgr, err := server.NewWAGManager(server.WAGConfig{
+		SigningAlgorithm:       "ML-DSA-65",
+		AllowInsecureLocalhost: true,
+		Profiles: map[string]server.WAGProfileConfig{
+			"anthropic": {
+				Mode: "as",
+				Providers: []server.WAGProviderConfig{
+					{
+						ID:               "anthropic-org",
+						Issuer:           "https://identity.anthropic.com/agents",
+						TenantClaimName:  "tenant",
+						TenantClaimValue: "org_01MCP",
+						JWKS:             &wag.JWKS{Keys: []wag.JWK{widpKP.PublicJWK}},
+					},
+				},
+				AllowedScopes: []string{"mcp:read"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cert, err := tunnel.GenerateSelfSignedCert([]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pqcLn, err := tunnel.ListenPQC("127.0.0.1:0", cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pqcLn.Close() }()
+
+	reg := server.NewRegistry()
+	defer reg.CloseAll()
+	go func() {
+		for {
+			c, err := pqcLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				tc := conn.(*tls.Conn)
+				if tc.Handshake() != nil {
+					_ = conn.Close()
+					return
+				}
+				sess, err := tunnel.ServerSession(tc)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+				st, err := sess.Accept()
+				if err != nil {
+					_ = sess.Close()
+					return
+				}
+				defer func() { _ = st.Close() }()
+				req, err := core.ReadHandshake(st)
+				if err != nil {
+					_ = sess.Close()
+					return
+				}
+				pol, err := server.BuildPolicyWithWAG(req, server.DefaultMaxResponseTimeout, wagMgr)
+				if err != nil {
+					_ = core.WriteHandshakeResp(st, core.HandshakeResp{Success: false, Error: err.Error()})
+					_ = sess.Close()
+					return
+				}
+				_ = reg.Register(req.Subdomain, sess, pol)
+				_ = core.WriteHandshakeResp(st, core.HandshakeResp{Success: true, AssignedURL: "https://" + req.Subdomain + ".tunnels.test"})
+				go func() {
+					<-sess.CloseChan()
+					reg.Unregister(req.Subdomain, sess)
+				}()
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Without AllowWAGProfiles, auth_mode="wag" MUST be denied by operator policy.
+	lockedMgr, err := NewTunnelManager(ctx, ManagerConfig{
+		ServerAddr: pqcLn.Addr().String(),
+		CACertFile: caPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockedMgr.Open(ctx, OpenRequest{Port: 3001, AuthMode: "wag", WAGProfile: "anthropic"}); err == nil {
+		t.Fatal("expected auth_mode='wag' to fail when operator did not configure -wag-profiles")
+	}
+
+	// 2. With AllowWAGProfiles=["anthropic"], unapproved profile fails and approved profile opens cleanly.
+	wagEnabledMgr, err := NewTunnelManager(ctx, ManagerConfig{
+		ServerAddr:       pqcLn.Addr().String(),
+		CACertFile:       caPath,
+		AllowWAGProfiles: []string{"anthropic"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wagEnabledMgr.CloseAll()
+
+	if _, err := wagEnabledMgr.Open(ctx, OpenRequest{Port: 3001, AuthMode: "wag", WAGProfile: "other"}); err == nil {
+		t.Fatal("expected unapproved wag_profile to be rejected")
+	}
+
+	res, err := wagEnabledMgr.Open(ctx, OpenRequest{
+		Port:       3001,
+		AuthMode:   "wag",
+		WAGScopes:  []string{"mcp:read"},
+		AllowPaths: []string{"/mcp"},
+	})
+	if err != nil {
+		t.Fatalf("expected approved WAG tunnel to open (defaulting to single profile), got %v", err)
+	}
+	if res.AuthMode != "wag" || res.WAGProfile != "anthropic" || res.Secret != "" {
+		t.Fatalf("unexpected WAG open result: %+v", res)
+	}
 }

@@ -22,12 +22,15 @@ const (
 	maxLogLines = 500000
 	// topOffendersLimit caps how many IPs appear in the aggregated summary.
 	topOffendersLimit = 15
+	// topAgentsLimit caps how many WAG agent principals appear in the aggregated summary.
+	topAgentsLimit = 20
 	// maxTunnelsInSummary caps per-subdomain breakdown entries.
 	maxTunnelsInSummary = 50
 )
 
 var (
 	validSubdomainRe = regexp.MustCompile(`^[a-z0-9][a-z0-9\-]{0,61}[a-z0-9]$|^[a-z0-9]$`)
+	validPrincipalRe = regexp.MustCompile(`^[A-Za-z0-9._:@/%+\-]{1,128}$`)
 	knownMetricRe    = regexp.MustCompile(`^(qtun_[a-z0-9_]+)\s+([0-9]+)$`)
 )
 
@@ -65,9 +68,20 @@ type TunnelStats struct {
 	BodyTooLarge     int    `json:"body_too_large,omitempty"`
 	UpstreamTimeouts int    `json:"upstream_timeouts,omitempty"`
 	UpstreamErrors   int    `json:"upstream_errors,omitempty"`
+	WAGTokensIssued  int    `json:"wag_tokens_issued,omitempty"`
+	WAGVerified      int    `json:"wag_verified,omitempty"`
 
 	totalDurationSec int
 	durationSamples  int
+}
+
+// AgentStats holds sanitized WAG workload activity counts keyed on compound wag_principal
+// (never untrusted nickname free text).
+type AgentStats struct {
+	Principal    string `json:"principal"`
+	TokensIssued int    `json:"tokens_issued,omitempty"`
+	Verified     int    `json:"verified,omitempty"`
+	TotalEvents  int    `json:"total_events"`
 }
 
 // Anomaly represents a deterministic rule-based finding.
@@ -90,6 +104,7 @@ type Summary struct {
 	Truncated       bool              `json:"truncated,omitempty"`
 	EventCounts     map[string]int    `json:"event_counts"`
 	TopOffendingIPs []IPStats         `json:"top_offending_ips,omitempty"`
+	TopAgents       []AgentStats      `json:"top_agents,omitempty"`
 	Tunnels         []TunnelStats     `json:"tunnels,omitempty"`
 	Metrics         map[string]uint64 `json:"metrics,omitempty"`
 	Anomalies       []Anomaly         `json:"anomalies,omitempty"`
@@ -99,15 +114,16 @@ type Summary struct {
 // Attacker-controlled free text (User-Agent, raw query strings, error details, paths)
 // is intentionally never forwarded into the LLM prompt.
 type rawLogRecord struct {
-	Time        string `json:"time"`
-	Level       string `json:"level"`
-	Msg         string `json:"msg"`
-	Event       string `json:"event"`
-	Subdomain   string `json:"subdomain"`
-	IP          string `json:"ip"`
-	Remote      string `json:"remote"`
-	RemoteIP    string `json:"remote_ip"`
-	DurationSec int    `json:"duration_sec"`
+	Time         string `json:"time"`
+	Level        string `json:"level"`
+	Msg          string `json:"msg"`
+	Event        string `json:"event"`
+	Subdomain    string `json:"subdomain"`
+	IP           string `json:"ip"`
+	Remote       string `json:"remote"`
+	RemoteIP     string `json:"remote_ip"`
+	DurationSec  int    `json:"duration_sec"`
+	WAGPrincipal string `json:"wag_principal"`
 }
 
 func sanitizeIP(raw string) string {
@@ -137,12 +153,24 @@ func sanitizeSubdomain(raw string) string {
 	return sub
 }
 
-// inferEvent normalizes both explicit v2 `event` tags and legacy v1 slog `msg` strings.
+func sanitizePrincipal(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if !validPrincipalRe.MatchString(p) {
+		return "invalid-principal"
+	}
+	return p
+}
+
+// inferEvent normalizes both explicit v2/v3 `event` tags and legacy v1 slog `msg` strings.
 func inferEvent(rec rawLogRecord) string {
 	switch rec.Event {
 	case "tunnel_mounted", "tunnel_unmounted", "agent_auth_failed", "pqc_rejected",
 		"auth_failed", "auth_locked_out", "ip_blocked", "path_blocked",
-		"rate_limited", "body_too_large", "upstream_timeout", "upstream_error":
+		"rate_limited", "body_too_large", "upstream_timeout", "upstream_error",
+		"wag_token_issued", "wag_verified":
 		return rec.Event
 	}
 
@@ -194,6 +222,7 @@ func ParseLogs(r io.Reader, opts ParseOptions) (*Summary, error) {
 	}
 	ipMap := make(map[string]*IPStats)
 	tunnelMap := make(map[string]*TunnelStats)
+	agentMap := make(map[string]*AgentStats)
 
 	var firstTime, lastTime time.Time
 
@@ -210,6 +239,14 @@ func ParseLogs(r io.Reader, opts ParseOptions) (*Summary, error) {
 		if !ok {
 			st = &TunnelStats{Subdomain: sub}
 			tunnelMap[sub] = st
+		}
+		return st
+	}
+	getAgent := func(principal string) *AgentStats {
+		st, ok := agentMap[principal]
+		if !ok {
+			st = &AgentStats{Principal: principal}
+			agentMap[principal] = st
 		}
 		return st
 	}
@@ -268,8 +305,11 @@ func ParseLogs(r io.Reader, opts ParseOptions) (*Summary, error) {
 		}
 		ip := sanitizeIP(ipRaw)
 		sub := sanitizeSubdomain(rec.Subdomain)
+		principal := sanitizePrincipal(rec.WAGPrincipal)
 
-		if ip != "" && event != "tunnel_mounted" && event != "tunnel_unmounted" && event != "upstream_error" && event != "upstream_timeout" {
+		if ip != "" && event != "tunnel_mounted" && event != "tunnel_unmounted" &&
+			event != "upstream_error" && event != "upstream_timeout" &&
+			event != "wag_token_issued" && event != "wag_verified" {
 			st := getIP(ip)
 			st.TotalEvents++
 			switch event {
@@ -319,6 +359,21 @@ func ParseLogs(r io.Reader, opts ParseOptions) (*Summary, error) {
 				ts.UpstreamTimeouts++
 			case "upstream_error":
 				ts.UpstreamErrors++
+			case "wag_token_issued":
+				ts.WAGTokensIssued++
+			case "wag_verified":
+				ts.WAGVerified++
+			}
+		}
+
+		if principal != "" && (event == "wag_token_issued" || event == "wag_verified") {
+			ag := getAgent(principal)
+			ag.TotalEvents++
+			switch event {
+			case "wag_token_issued":
+				ag.TokensIssued++
+			case "wag_verified":
+				ag.Verified++
 			}
 		}
 	}
@@ -347,6 +402,22 @@ func ParseLogs(r io.Reader, opts ParseOptions) (*Summary, error) {
 		ips = ips[:topOffendersLimit]
 	}
 	summary.TopOffendingIPs = ips
+
+	// Sort WAG agents descending by TotalEvents, then principal for deterministic output.
+	agents := make([]AgentStats, 0, len(agentMap))
+	for _, st := range agentMap {
+		agents = append(agents, *st)
+	}
+	sort.Slice(agents, func(i, j int) bool {
+		if agents[i].TotalEvents != agents[j].TotalEvents {
+			return agents[i].TotalEvents > agents[j].TotalEvents
+		}
+		return agents[i].Principal < agents[j].Principal
+	})
+	if len(agents) > topAgentsLimit {
+		agents = agents[:topAgentsLimit]
+	}
+	summary.TopAgents = agents
 
 	// Finalize per-tunnel statistics sorted by subdomain.
 	tunnels := make([]TunnelStats, 0, len(tunnelMap))
@@ -496,6 +567,15 @@ func RenderDeterministicMarkdown(s *Summary) string {
 			fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d | %d | %d | %d | %d |\n",
 				ip.IP, ip.TotalEvents, ip.AuthFailed, ip.AuthLockedOut, ip.IPBlocked,
 				ip.PathBlocked, ip.RateLimited, ip.AgentAuthFailed, ip.PQCRejected)
+		}
+	}
+
+	if len(s.TopAgents) > 0 {
+		b.WriteString("\n## Verified WAG Agents\n\n")
+		b.WriteString("| Agent Principal | Tokens Issued | Direct Verifications | Total |\n")
+		b.WriteString("|---|---:|---:|---:|\n")
+		for _, a := range s.TopAgents {
+			fmt.Fprintf(&b, "| `%s` | %d | %d | %d |\n", a.Principal, a.TokensIssued, a.Verified, a.TotalEvents)
 		}
 	}
 

@@ -27,6 +27,7 @@ type ProxyConfig struct {
 	BaseDomain     string
 	TrustedProxies []*net.IPNet
 	AuthLimiter    *ratelimit.AuthFailLimiter
+	WAGManager     *WAGManager
 }
 
 type requestStateContextKey struct{}
@@ -250,10 +251,28 @@ func BuildHandler(registry core.TunnelRegistry, cfg ProxyConfig) http.Handler {
 		handler := middleware.Chain(
 			reverseProxy,
 			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					next.ServeHTTP(w, StripUntrustedAgentHeaders(r))
+				})
+			}),
+			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
 				return middleware.IPWhitelistMiddleware(policy.AllowCIDRs, cfg.TrustedProxies, next)
 			}),
 			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
 				return middleware.RateLimitMiddleware(rateLimiter, cfg.TrustedProxies, next)
+			}),
+			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if policy.WAGProfile == "" {
+						next.ServeHTTP(w, r)
+						return
+					}
+					r2, handled := cfg.WAGManager.HandleTunnelRequest(w, r, subdomain, policy, cfg.BaseDomain, cfg.AuthLimiter, concLimiter, cfg.TrustedProxies)
+					if handled {
+						return
+					}
+					next.ServeHTTP(w, r2)
+				})
 			}),
 			core.ProxyMiddlewareFunc(func(next http.Handler) http.Handler {
 				return middleware.BasicAuthMiddleware(policy.BasicAuthUsr, policy.BasicAuthPwd, cfg.AuthLimiter, cfg.TrustedProxies, next)

@@ -6,12 +6,12 @@ import (
 )
 
 // ProtocolVersion is embedded in all handshakes to ensure client-server compatibility.
-// v2 introduces AI-ready edge policies (API keys, host rewriting, per-tunnel timeouts,
-// rate/concurrency limits, path allowlists, body limits) with strict unknown-field rejection.
-const ProtocolVersion = "v2"
+// v3 adds Workload Authorization Grant (WAG) edge authentication policies
+// (wag_profile, wag_scopes) with strict unknown-field rejection.
+const ProtocolVersion = "v3"
 
-// MaxHandshakeSize caps JSON handshake requests and responses at 4KB to prevent memory exhaustion.
-const MaxHandshakeSize = 4096
+// MaxHandshakeSize caps JSON handshake requests and responses at 8KB to prevent memory exhaustion.
+const MaxHandshakeSize = 8192
 
 // HandshakeReq is sent by the qtun agent to the server over the designated auth stream.
 type HandshakeReq struct {
@@ -24,6 +24,8 @@ type HandshakeReq struct {
 	BasicAuthUsr string   `json:"basic_auth_usr,omitempty"`
 	BasicAuthPwd string   `json:"basic_auth_pwd,omitempty"`
 	APIKeys      []string `json:"api_keys,omitempty"`
+	WAGProfile   string   `json:"wag_profile,omitempty"`
+	WAGScopes    []string `json:"wag_scopes,omitempty"`
 	AllowPaths   []string `json:"allow_paths,omitempty"`
 
 	// Edge proxy behavior & resource limits for AI/LLM, MCP, and webhook workloads.

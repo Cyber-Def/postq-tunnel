@@ -12,6 +12,11 @@
 #   - Set QTUN_INSECURE=false on the agent (it will verify the server's Let's Encrypt certificate)
 #   - Uncomment ports 80:80 and 443:443 + cap_add: [NET_BIND_SERVICE] below
 #
+# Workload Authorization Grant (WAG) for remote MCP servers / AI agents:
+#   - Copy wag.example.json -> wag.json and set your tenant ID / WIdP issuer
+#   - Uncomment the read-only wag.json volume mount below and set QTUN_WAG_CONFIG=/etc/qtunnel/wag.json
+#   - On the agent, set QTUN_WAG_PROFILE=anthropic (and optionally QTUN_WAG_SCOPES=mcp:read)
+#
 # Security notes:
 #   - Port 9090 (metrics/health) is published to host 127.0.0.1 only — not publicly exposed.
 #   - Port 4443 (agent control plane) requires QTUN_TOKEN authentication and should be firewall-restricted in production.
@@ -44,12 +49,15 @@ services:
     #   - NET_BIND_SERVICE
     volumes:
       - certmagic-data:/data
+      # Optional WAG config (copy wag.example.json -> wag.json and set QTUN_WAG_CONFIG=/etc/qtunnel/wag.json):
+      # - ./wag.json:/etc/qtunnel/wag.json:ro
     networks:
       - tunnel-internal
     environment:
       - QTUN_DOMAIN=${QTUN_DOMAIN:-} # Leave empty for local HTTP mode
       - QTUN_EMAIL=${QTUN_EMAIL:-}   # ACME registration email (production)
       - QTUN_TOKEN=${QTUN_TOKEN:-dev-local-token}
+      - QTUN_WAG_CONFIG=${QTUN_WAG_CONFIG:-} # Optional path inside container, e.g. /etc/qtunnel/wag.json
       # Bind metrics on container interface so host 127.0.0.1:9090 port publishing can reach it
       - QTUN_METRICS_ADDR=0.0.0.0:9090
     restart: unless-stopped
@@ -72,6 +80,9 @@ services:
       - tunnel-internal
     environment:
       - QTUN_TOKEN=${QTUN_TOKEN:-dev-local-token}
+      # Optional WAG edge auth profile registered on qtunnel (mutually exclusive with QTUN_AUTH / QTUN_API_KEY):
+      - QTUN_WAG_PROFILE=${QTUN_WAG_PROFILE:-}
+      - QTUN_WAG_SCOPES=${QTUN_WAG_SCOPES:-}
       # Local dev uses self-signed dummy cert on :4443; set false in production with QTUN_DOMAIN or QTUN_CA_CERT
       - QTUN_INSECURE=${QTUN_INSECURE:-true}
     command:

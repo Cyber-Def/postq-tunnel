@@ -15,6 +15,10 @@ const (
 	MaxAllowPaths = 32
 	// MaxAPIKeys caps the number of API keys per tunnel.
 	MaxAPIKeys = 16
+	// MaxWAGScopes caps the number of required WAG scopes per tunnel.
+	MaxWAGScopes = 32
+	// MaxWAGProfileNameLen is the maximum length of a server-registered WAG profile name.
+	MaxWAGProfileNameLen = 64
 	// MaxHostHeaderLen is the maximum RFC 1035 hostname length (plus optional port).
 	MaxHostHeaderLen = 259
 	// MaxAllowedRPS is the upper sanity bound for per-IP RPS policies.
@@ -189,4 +193,62 @@ func ParseByteSize(raw string) (int64, error) {
 		return 0, fmt.Errorf("byte size %q overflows int64", raw)
 	}
 	return val * mult, nil
+}
+
+// ValidateWAGProfile validates a server-side WAG profile name (lowercase alphanumeric, '-', '_', 1-64 chars).
+func ValidateWAGProfile(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n") {
+		return "", errors.New("wag_profile must not contain CR/LF")
+	}
+	name := strings.ToLower(strings.TrimSpace(raw))
+	if name == "" {
+		return "", nil
+	}
+	if len(name) > MaxWAGProfileNameLen {
+		return "", fmt.Errorf("wag_profile exceeds maximum length (%d)", MaxWAGProfileNameLen)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		isSep := (c == '-' || c == '_') && i > 0
+		if !isLower && !isDigit && !isSep {
+			return "", fmt.Errorf("wag_profile %q contains invalid character %q (allowed: a-z, 0-9, '-', '_')", raw, c)
+		}
+	}
+	return name, nil
+}
+
+// ParseWAGScopes validates and deduplicates RFC 6749 §3.3 OAuth scope tokens.
+func ParseWAGScopes(raw []string) ([]string, error) {
+	var scopes []string
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		if strings.ContainsAny(entry, "\r\n") {
+			return nil, errors.New("wag_scope must not contain CR/LF")
+		}
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		if len(scopes) >= MaxWAGScopes {
+			return nil, fmt.Errorf("too many wag_scopes (max %d)", MaxWAGScopes)
+		}
+		if len(s) > 128 {
+			return nil, fmt.Errorf("wag_scope %q exceeds maximum length (128)", s)
+		}
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			// RFC 6749 §3.3 scope-token: %x21 / %x23-5B / %x5D-7E
+			if c < 0x21 || c > 0x7e || c == '"' || c == '\\' {
+				return nil, fmt.Errorf("wag_scope %q contains forbidden character %q", s, c)
+			}
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		scopes = append(scopes, s)
+	}
+	return scopes, nil
 }

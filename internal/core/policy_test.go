@@ -136,3 +136,25 @@ func TestParseByteSize(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateWAGProfileAndScopes(t *testing.T) {
+	got, err := ValidateWAGProfile(" Anthropic_Prod-1 ")
+	if err != nil || got != "anthropic_prod-1" {
+		t.Fatalf("ValidateWAGProfile got (%q, %v), want (anthropic_prod-1, nil)", got, err)
+	}
+	for _, bad := range []string{"-bad", "bad name", "bad\nname", "https://issuer.example"} {
+		if _, err := ValidateWAGProfile(bad); err == nil {
+			t.Errorf("ValidateWAGProfile(%q) expected error", bad)
+		}
+	}
+
+	scopes, err := ParseWAGScopes([]string{"mcp:read", " mcp:write ", "mcp:read", ""})
+	if err != nil || !slices.Equal(scopes, []string{"mcp:read", "mcp:write"}) {
+		t.Fatalf("ParseWAGScopes got (%v, %v)", scopes, err)
+	}
+	for _, bad := range [][]string{{"bad scope"}, {"bad\"scope"}, {"bad\\scope"}, {"bad\nscope"}} {
+		if _, err := ParseWAGScopes(bad); err == nil {
+			t.Errorf("ParseWAGScopes(%v) expected error", bad)
+		}
+	}
+}

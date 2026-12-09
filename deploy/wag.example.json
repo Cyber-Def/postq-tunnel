@@ -1,0 +1,42 @@
+{
+  "signing_algorithm": "ML-DSA-65",
+  "access_token_ttl": "5m",
+  "allow_insecure_localhost": false,
+  "profiles": {
+    "anthropic": {
+      "mode": "as",
+      "profile": "wag",
+      "providers": [
+        {
+          "id": "anthropic-org",
+          "issuer": "https://identity.anthropic.com/agents",
+          "tenant_claim_name": "tenant",
+          "tenant_claim_value": "org_REPLACE_WITH_YOUR_ORG_ID"
+        }
+      ],
+      "allowed_scopes": [
+        "mcp:read",
+        "mcp:write",
+        "tools:read",
+        "tools:execute"
+      ],
+      "default_scopes": [
+        "mcp:read"
+      ],
+      "forward_identity_headers": true
+    },
+    "claude-tag": {
+      "mode": "direct",
+      "profile": "claude_tag",
+      "providers": [
+        {
+          "id": "anthropic-tag",
+          "issuer": "https://identity.anthropic.com/agents",
+          "tenant_claim_name": "tenant",
+          "tenant_claim_value": "org_REPLACE_WITH_YOUR_ORG_ID"
+        }
+      ],
+      "forward_identity_headers": true
+    }
+  }
+}

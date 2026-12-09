@@ -1,7 +1,7 @@
 # Setup and installation guide (PostQ-Tunnel)
 
 ## 0. Infrastructure requirements
-- Go 1.24 or newer (Go 1.26+ recommended).
+- Go 1.27 or newer (required for native `crypto/mlkem` and `crypto/mldsa` post-quantum cryptography).
 - A public VPS with a dedicated public IP address (such as an Ubuntu or Debian VM).
 - A domain name (for example, `tunnels.yourdomain.com`) with an A record pointing to the VPS IP, plus a wildcard DNS record `*.tunnels.yourdomain.com` so tunnels can claim subdomains dynamically (for example, `vllm.tunnels.yourdomain.com`).
 
@@ -27,6 +27,8 @@ export QTUN_DOMAIN="tunnels.yourdomain.com"
 export QTUN_EMAIL="admin@yourdomain.com"          # Required for Let's Encrypt certificates
 export QTUN_TOKEN="replace-with-strong-random-token" # Required in production for agent auth
 export QTUN_MAX_RESPONSE_TIMEOUT="10m"            # Optional ceiling for agent -response-timeout
+# Optional: enable Workload Authorization Grant (WAG) edge gateway (see deploy/wag.example.json)
+# export QTUN_WAG_CONFIG="/etc/qtunnel/wag.json"
 
 # Binding ports 80 and 443 typically requires root privileges or CAP_NET_BIND_SERVICE.
 sudo -E ./qtunnel
@@ -92,3 +94,5 @@ Add `qtun mcp` to your MCP client configuration (Claude Code, Cursor, Codex CLI)
   }
 }
 ```
+
+To let coding agents also open WAG-protected tunnels (`auth_mode: "wag"`), pass `-wag-profiles "anthropic,claude-tag"` (or set `QTUN_MCP_WAG_PROFILES`) with the subset of server-registered WAG profiles you approve.

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 
@@ -181,7 +182,7 @@ func PathAllowlistMiddleware(allowedPaths []string, trustedProxies []*net.IPNet,
 			return
 		}
 
-		if !isPathAllowed(r.URL.Path, r.URL.RawPath, r.URL.EscapedPath(), allowedPaths) {
+		if !IsPathAllowed(r.URL, allowedPaths) {
 			metrics.AddForbidden()
 			slog.Warn("Path blocked by allowlist",
 				"event", "path_blocked",
@@ -197,11 +198,13 @@ func PathAllowlistMiddleware(allowedPaths []string, trustedProxies []*net.IPNet,
 	})
 }
 
-func isPathAllowed(urlPath, rawPath, escapedPath string, allowedPaths []string) bool {
+// IsPathAllowed checks path safety and matches the configured URL path prefixes.
+func IsPathAllowed(u *url.URL, allowedPaths []string) bool {
 	// Reject raw or percent-encoded path traversal and backslashes.
-	lowerEscaped := strings.ToLower(escapedPath)
+	urlPath := u.Path
+	lowerEscaped := strings.ToLower(u.EscapedPath())
 	if strings.Contains(urlPath, "\\") ||
-		strings.Contains(rawPath, "\\") ||
+		strings.Contains(u.RawPath, "\\") ||
 		strings.Contains(lowerEscaped, "%5c") ||
 		strings.Contains(lowerEscaped, "%2e%2e") ||
 		strings.Contains(lowerEscaped, "..") {
@@ -211,6 +214,9 @@ func isPathAllowed(urlPath, rawPath, escapedPath string, allowedPaths []string) 
 		if seg == ".." {
 			return false
 		}
+	}
+	if len(allowedPaths) == 0 {
+		return true
 	}
 
 	if urlPath == "" {

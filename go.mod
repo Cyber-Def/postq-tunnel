@@ -1,8 +1,9 @@
 module github.com/Cyber-Def/postq-tunnel
 
-go 1.26.11
+go 1.27
 
 require (
+	github.com/Cyber-Def/go-wag v0.1.0
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/hashicorp/yamux v0.1.2
 	github.com/modelcontextprotocol/go-sdk v1.9.1

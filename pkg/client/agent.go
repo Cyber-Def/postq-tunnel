@@ -42,6 +42,8 @@ type Config struct {
 	BasicAuthUsr        string
 	BasicAuthPwd        string
 	APIKeys             []string
+	WAGProfile          string
+	WAGScopes           []string
 	AllowPaths          []string
 	HostHeader          string
 	ResponseTimeout     time.Duration
@@ -143,6 +145,8 @@ func ParseFlagSet(fs *flag.FlagSet, args []string) (*Config, error) {
 	fs.StringVar(&cfg.AllowCIDRs, "allow-ip", os.Getenv("QTUN_ALLOW_IP"), "Comma-separated CIDRs to whitelist (env: QTUN_ALLOW_IP)")
 	authFull := fs.String("auth", os.Getenv("QTUN_AUTH"), "Basic Auth in format 'user:pass' (env: QTUN_AUTH)")
 	apiKeyRaw := fs.String("api-key", os.Getenv("QTUN_API_KEY"), "Comma-separated Bearer / X-API-Key secrets (env: QTUN_API_KEY)")
+	wagProfileRaw := fs.String("wag-profile", os.Getenv("QTUN_WAG_PROFILE"), "Server-registered Workload Authorization Grant (WAG) profile name (env: QTUN_WAG_PROFILE)")
+	wagScopesRaw := fs.String("wag-scopes", os.Getenv("QTUN_WAG_SCOPES"), "Comma-separated required OAuth/WAG scopes when -wag-profile is set (env: QTUN_WAG_SCOPES)")
 	allowPathRaw := fs.String("allow-path", os.Getenv("QTUN_ALLOW_PATH"), "Comma-separated allowed URL path prefixes, e.g. '/v1/,/health' (env: QTUN_ALLOW_PATH)")
 	hostHeaderRaw := fs.String("host-header", os.Getenv("QTUN_HOST_HEADER"), "Rewrite upstream Host header, e.g. 'localhost:8000' or 'rewrite' to match -local (env: QTUN_HOST_HEADER)")
 	fs.DurationVar(&cfg.ResponseTimeout, "response-timeout", envDurationOrDefault("QTUN_RESPONSE_TIMEOUT", 30*time.Second), "Upstream response header timeout, e.g. '120s' or '5m' (env: QTUN_RESPONSE_TIMEOUT)")
@@ -176,8 +180,37 @@ func ParseFlagSet(fs *flag.FlagSet, args []string) (*Config, error) {
 		}
 		cfg.APIKeys = rawKeys
 	}
-	if (cfg.BasicAuthUsr != "" || cfg.BasicAuthPwd != "") && len(cfg.APIKeys) > 0 {
-		return nil, errors.New("cannot use -auth and -api-key on the same tunnel; pick one auth mode")
+
+	wagProfile, err := core.ValidateWAGProfile(*wagProfileRaw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid -wag-profile: %w", err)
+	}
+	cfg.WAGProfile = wagProfile
+
+	rawWAGScopes := splitCSV(*wagScopesRaw)
+	if len(rawWAGScopes) > 0 {
+		parsedScopes, err := core.ParseWAGScopes(rawWAGScopes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid -wag-scopes: %w", err)
+		}
+		if cfg.WAGProfile == "" {
+			return nil, errors.New("-wag-scopes requires -wag-profile")
+		}
+		cfg.WAGScopes = parsedScopes
+	}
+
+	authModes := 0
+	if cfg.BasicAuthUsr != "" || cfg.BasicAuthPwd != "" {
+		authModes++
+	}
+	if len(cfg.APIKeys) > 0 {
+		authModes++
+	}
+	if cfg.WAGProfile != "" {
+		authModes++
+	}
+	if authModes > 1 {
+		return nil, errors.New("cannot combine -auth, -api-key, and -wag-profile on the same tunnel; pick one auth mode")
 	}
 
 	rawPaths := splitCSV(*allowPathRaw)
@@ -291,6 +324,8 @@ func RunTunnel(ctx context.Context, cfg *Config) error {
 		BasicAuthUsr:        cfg.BasicAuthUsr,
 		BasicAuthPwd:        cfg.BasicAuthPwd,
 		APIKeys:             cfg.APIKeys,
+		WAGProfile:          cfg.WAGProfile,
+		WAGScopes:           cfg.WAGScopes,
 		AllowPaths:          cfg.AllowPaths,
 		HostHeader:          resolvedHost,
 		ResponseTimeoutSec:  responseTimeoutSec,

@@ -22,7 +22,34 @@ export QTUN_API_KEY="sk-primary-key,sk-rotation-key"
 ```
 Point any OpenAI-compatible client to `https://vllm.tunnels.yourdomain.com/v1` with `Authorization: Bearer sk-primary-key`. SSE streaming tokens flush immediately while edge auth headers are stripped before reaching vLLM.
 
-## 2. Exposing a local MCP server (Streamable HTTP)
+## 2. Exposing a local MCP server (Streamable HTTP) with WAG or Bearer Auth
+
+### Option A: Per-agent Workload Authorization Grant (WAG + Post-Quantum ML-DSA-65)
+Configure your trusted Workload Identity Provider once on `qtunnel` using [`deploy/wag.example.json`](../../deploy/wag.example.json):
+```bash
+export QTUN_DOMAIN="tunnels.yourdomain.com"
+export QTUN_TOKEN="replace-with-strong-random-token"
+export QTUN_WAG_CONFIG="/etc/qtunnel/wag.json"
+./qtunnel
+```
+Then expose your local MCP server (even if the local server has no built-in OAuth implementation):
+```bash
+export QTUN_TOKEN="replace-with-strong-random-token"
+
+./qtun \
+  -server tunnels.yourdomain.com:4443 \
+  -sub mytools \
+  -local 127.0.0.1:3001 \
+  -wag-profile anthropic \
+  -wag-scopes "mcp:read,tools:execute" \
+  -allow-path "/mcp" \
+  -host-header rewrite \
+  -response-timeout 5m \
+  -max-concurrency-per-ip 4
+```
+`qtunnel` automatically serves RFC 9728 (`/.well-known/oauth-protected-resource/mcp`), RFC 8414 (`/.well-known/oauth-authorization-server`), JWKS (`/.well-known/jwks.json`), and `/oauth/token` (minting post-quantum `ML-DSA-65` access tokens), strips external `Authorization` headers, and logs per-agent `wag_principal` telemetry for `insight`.
+
+### Option B: Static Bearer API key
 Modern MCP servers often enforce `Host: localhost` checks for DNS-rebinding protection and require Bearer authentication when accessed remotely:
 ```bash
 export QTUN_TOKEN="replace-with-strong-random-token"

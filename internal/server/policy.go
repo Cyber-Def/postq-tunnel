@@ -9,9 +9,15 @@ import (
 	"github.com/Cyber-Def/postq-tunnel/internal/middleware"
 )
 
-// BuildPolicy validates all edge policy fields in a v2 HandshakeReq and returns a TunnelPolicy.
+// BuildPolicy validates all edge policy fields in a v3 HandshakeReq and returns a TunnelPolicy.
 // Any invalid or conflicting policy fails closed with an explicit error.
 func BuildPolicy(req core.HandshakeReq, maxResponseTimeout time.Duration) (core.TunnelPolicy, error) {
+	return BuildPolicyWithWAG(req, maxResponseTimeout, nil)
+}
+
+// BuildPolicyWithWAG validates all edge policy fields in a HandshakeReq including optional
+// server-registered Workload Authorization Grant (WAG) profiles.
+func BuildPolicyWithWAG(req core.HandshakeReq, maxResponseTimeout time.Duration, wagMgr *WAGManager) (core.TunnelPolicy, error) {
 	if maxResponseTimeout <= 0 {
 		maxResponseTimeout = DefaultMaxResponseTimeout
 	}
@@ -25,8 +31,37 @@ func BuildPolicy(req core.HandshakeReq, maxResponseTimeout time.Duration) (core.
 	if err != nil {
 		return core.TunnelPolicy{}, fmt.Errorf("invalid api_keys: %w", err)
 	}
-	if hasBasic && len(apiKeys) > 0 {
-		return core.TunnelPolicy{}, errors.New("cannot enable both basic auth and api_keys on the same tunnel")
+
+	wagProfile, err := core.ValidateWAGProfile(req.WAGProfile)
+	if err != nil {
+		return core.TunnelPolicy{}, fmt.Errorf("invalid wag_profile: %w", err)
+	}
+	wagScopes, err := core.ParseWAGScopes(req.WAGScopes)
+	if err != nil {
+		return core.TunnelPolicy{}, fmt.Errorf("invalid wag_scopes: %w", err)
+	}
+	if len(wagScopes) > 0 && wagProfile == "" {
+		return core.TunnelPolicy{}, errors.New("wag_scopes requires wag_profile")
+	}
+
+	authModes := 0
+	if hasBasic {
+		authModes++
+	}
+	if len(apiKeys) > 0 {
+		authModes++
+	}
+	if wagProfile != "" {
+		authModes++
+	}
+	if authModes > 1 {
+		return core.TunnelPolicy{}, errors.New("basic auth, api_keys, and wag_profile are mutually exclusive on a tunnel")
+	}
+
+	if wagProfile != "" {
+		if err := wagMgr.ValidateTunnelPolicy(wagProfile, wagScopes); err != nil {
+			return core.TunnelPolicy{}, err
+		}
 	}
 
 	allowCIDRs, err := middleware.ParseCIDRs(req.AllowCIDRs)
@@ -75,6 +110,8 @@ func BuildPolicy(req core.HandshakeReq, maxResponseTimeout time.Duration) (core.
 		BasicAuthUsr:        req.BasicAuthUsr,
 		BasicAuthPwd:        req.BasicAuthPwd,
 		APIKeys:             apiKeys,
+		WAGProfile:          wagProfile,
+		WAGScopes:           wagScopes,
 		AllowPaths:          allowPaths,
 		HostHeader:          hostHeader,
 		ResponseTimeout:     respTimeout,
@@ -88,6 +125,8 @@ func BuildPolicy(req core.HandshakeReq, maxResponseTimeout time.Duration) (core.
 // AuthModeLabel returns a sanitized label describing the tunnel's authentication mode for logs.
 func AuthModeLabel(p core.TunnelPolicy) string {
 	switch {
+	case p.WAGProfile != "":
+		return "wag"
 	case len(p.APIKeys) > 0:
 		return "api_key"
 	case p.BasicAuthUsr != "" || p.BasicAuthPwd != "":

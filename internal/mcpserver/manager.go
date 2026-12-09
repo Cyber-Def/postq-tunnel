@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,6 +80,7 @@ type ManagerConfig struct {
 	Insecure            bool
 	LoopbackAddr        string
 	AllowPorts          []PortRange
+	AllowWAGProfiles    []string
 	AllowCIDRs          string
 	DefaultTTL          time.Duration
 	MaxTTL              time.Duration
@@ -94,7 +96,9 @@ type ManagerConfig struct {
 // OpenRequest holds validated parameters from an MCP open_tunnel tool call.
 type OpenRequest struct {
 	Port              int
-	AuthMode          string // "basic" or "bearer" (never empty/none)
+	AuthMode          string // "basic", "bearer", or "wag" (never empty/none)
+	WAGProfile        string
+	WAGScopes         []string
 	TTL               time.Duration
 	HostHeaderRewrite bool
 	ResponseTimeout   time.Duration
@@ -108,7 +112,9 @@ type OpenResult struct {
 	LocalTarget string    `json:"local_target"`
 	AuthMode    string    `json:"auth_mode"`
 	Username    string    `json:"username,omitempty"`
-	Secret      string    `json:"secret"`
+	Secret      string    `json:"secret,omitempty"`
+	WAGProfile  string    `json:"wag_profile,omitempty"`
+	WAGScopes   []string  `json:"wag_scopes,omitempty"`
 	ExpiresAt   time.Time `json:"expires_at"`
 	TTLSeconds  int       `json:"ttl_seconds"`
 }
@@ -237,8 +243,37 @@ func (m *TunnelManager) Open(ctx context.Context, req OpenRequest) (OpenResult, 
 	if authMode == "" {
 		authMode = "basic"
 	}
-	if authMode != "basic" && authMode != "bearer" {
-		return OpenResult{}, fmt.Errorf("invalid auth_mode %q: must be 'basic' or 'bearer' (unauthenticated tunnels are disabled)", req.AuthMode)
+	if authMode != "basic" && authMode != "bearer" && authMode != "wag" {
+		return OpenResult{}, fmt.Errorf("invalid auth_mode %q: must be 'basic', 'bearer', or 'wag' (unauthenticated tunnels are disabled)", req.AuthMode)
+	}
+
+	var wagProfile string
+	var wagScopes []string
+	if authMode == "wag" {
+		if len(m.cfg.AllowWAGProfiles) == 0 {
+			return OpenResult{}, errors.New("auth_mode 'wag' is disabled by operator policy (configure -wag-profiles to allow WAG profiles)")
+		}
+		var err error
+		wagProfile, err = core.ValidateWAGProfile(req.WAGProfile)
+		if err != nil {
+			return OpenResult{}, fmt.Errorf("invalid wag_profile: %w", err)
+		}
+		if wagProfile == "" {
+			if len(m.cfg.AllowWAGProfiles) == 1 {
+				wagProfile = m.cfg.AllowWAGProfiles[0]
+			} else {
+				return OpenResult{}, fmt.Errorf("wag_profile is required when multiple profiles are allowed (%s)", strings.Join(m.cfg.AllowWAGProfiles, ", "))
+			}
+		}
+		if !slices.Contains(m.cfg.AllowWAGProfiles, wagProfile) {
+			return OpenResult{}, fmt.Errorf("wag_profile %q is not in the operator-approved list", wagProfile)
+		}
+		wagScopes, err = core.ParseWAGScopes(req.WAGScopes)
+		if err != nil {
+			return OpenResult{}, fmt.Errorf("invalid wag_scopes: %w", err)
+		}
+	} else if req.WAGProfile != "" || len(req.WAGScopes) > 0 {
+		return OpenResult{}, errors.New("wag_profile and wag_scopes are only valid when auth_mode is 'wag'")
 	}
 
 	ttl := req.TTL
@@ -314,7 +349,8 @@ func (m *TunnelManager) Open(ctx context.Context, req OpenRequest) (OpenResult, 
 		tunnelCfg.HostHeader = fmt.Sprintf("localhost:%d", req.Port)
 	}
 
-	if authMode == "basic" {
+	switch authMode {
+	case "basic":
 		pwd, err := randomBase64URL(18)
 		if err != nil {
 			return OpenResult{}, fmt.Errorf("generate basic auth password: %w", err)
@@ -323,13 +359,16 @@ func (m *TunnelManager) Open(ctx context.Context, req OpenRequest) (OpenResult, 
 		secret = pwd
 		tunnelCfg.BasicAuthUsr = username
 		tunnelCfg.BasicAuthPwd = secret
-	} else {
+	case "bearer":
 		tok, err := randomBase64URL(24)
 		if err != nil {
 			return OpenResult{}, fmt.Errorf("generate api key: %w", err)
 		}
 		secret = "qtun_" + tok
 		tunnelCfg.APIKeys = []string{secret}
+	case "wag":
+		tunnelCfg.WAGProfile = wagProfile
+		tunnelCfg.WAGScopes = wagScopes
 	}
 
 	createdAt := time.Now()
@@ -422,6 +461,8 @@ func (m *TunnelManager) Open(ctx context.Context, req OpenRequest) (OpenResult, 
 		AuthMode:    authMode,
 		Username:    username,
 		Secret:      secret,
+		WAGProfile:  wagProfile,
+		WAGScopes:   wagScopes,
 		ExpiresAt:   expiresAt.UTC(),
 		TTLSeconds:  int(ttl.Seconds()),
 	}, nil

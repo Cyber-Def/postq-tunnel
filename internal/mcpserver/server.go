@@ -12,7 +12,9 @@ import (
 // Notice: there is intentionally NO host/IP parameter (always loopback) and NO option to disable auth.
 type OpenTunnelInput struct {
 	Port               int      `json:"port" jsonschema:"Local TCP port on localhost to expose (e.g. 5173 for Vite, 8000 for vLLM, 3000 for web app)"`
-	AuthMode           string   `json:"auth_mode,omitempty" jsonschema:"Authentication scheme enforced at edge: 'basic' (browser preview) or 'bearer' (API/MCP clients). Defaults to 'basic'."`
+	AuthMode           string   `json:"auth_mode,omitempty" jsonschema:"Authentication scheme enforced at edge: 'basic' (browser preview), 'bearer' (API/MCP clients), or 'wag' (Workload Authorization Grant when operator configured -wag-profiles). Defaults to 'basic'."`
+	WAGProfile         string   `json:"wag_profile,omitempty" jsonschema:"Operator-approved server WAG profile name (required when auth_mode='wag' and multiple profiles are enabled)."`
+	WAGScopes          []string `json:"wag_scopes,omitempty" jsonschema:"Optional required OAuth/WAG scopes enforced at edge when auth_mode='wag'."`
 	TTLMinutes         int      `json:"ttl_minutes,omitempty" jsonschema:"Auto-close lifetime in minutes (capped by operator's -max-ttl). Defaults to operator's -default-ttl."`
 	HostHeaderRewrite  *bool    `json:"host_header_rewrite,omitempty" jsonschema:"Rewrite upstream Host header to localhost:<port> (recommended for Vite, MCP servers, Ollama). Defaults to true."`
 	ResponseTimeoutSec int      `json:"response_timeout_sec,omitempty" jsonschema:"Upstream response header timeout in seconds for slow LLM/tool calls. Defaults to 120."`
@@ -21,15 +23,17 @@ type OpenTunnelInput struct {
 
 // OpenTunnelOutput is returned as structured output from open_tunnel.
 type OpenTunnelOutput struct {
-	ID          string `json:"id"`
-	URL         string `json:"url"`
-	LocalTarget string `json:"local_target"`
-	AuthMode    string `json:"auth_mode"`
-	Username    string `json:"username,omitempty"`
-	Secret      string `json:"secret"`
-	ExpiresAt   string `json:"expires_at"`
-	TTLSeconds  int    `json:"ttl_seconds"`
-	UsageHint   string `json:"usage_hint"`
+	ID          string   `json:"id"`
+	URL         string   `json:"url"`
+	LocalTarget string   `json:"local_target"`
+	AuthMode    string   `json:"auth_mode"`
+	Username    string   `json:"username,omitempty"`
+	Secret      string   `json:"secret,omitempty"`
+	WAGProfile  string   `json:"wag_profile,omitempty"`
+	WAGScopes   []string `json:"wag_scopes,omitempty"`
+	ExpiresAt   string   `json:"expires_at"`
+	TTLSeconds  int      `json:"ttl_seconds"`
+	UsageHint   string   `json:"usage_hint"`
 }
 
 // ListTunnelsInput is the empty argument object for list_tunnels.
@@ -84,6 +88,8 @@ func NewMCPServer(mgr *TunnelManager, versionStr string) *mcp.Server {
 		req := OpenRequest{
 			Port:              in.Port,
 			AuthMode:          in.AuthMode,
+			WAGProfile:        in.WAGProfile,
+			WAGScopes:         in.WAGScopes,
 			HostHeaderRewrite: rewrite,
 			AllowPaths:        in.AllowPaths,
 		}
@@ -104,10 +110,14 @@ func NewMCPServer(mgr *TunnelManager, versionStr string) *mcp.Server {
 		}
 
 		var hint string
-		if res.AuthMode == "basic" {
+		switch res.AuthMode {
+		case "basic":
 			hint = fmt.Sprintf("Open %s in a browser with username %q and password %q (expires at %s).",
 				res.URL, res.Username, res.Secret, res.ExpiresAt.Format(time.RFC3339))
-		} else {
+		case "wag":
+			hint = fmt.Sprintf("Protected by Workload Authorization Grant (WAG profile %q). Agents can discover OAuth/WAG metadata at %s/.well-known/oauth-protected-resource (expires at %s).",
+				res.WAGProfile, res.URL, res.ExpiresAt.Format(time.RFC3339))
+		default:
 			hint = fmt.Sprintf("Send requests to %s with header 'Authorization: Bearer %s' (expires at %s).",
 				res.URL, res.Secret, res.ExpiresAt.Format(time.RFC3339))
 		}
@@ -119,6 +129,8 @@ func NewMCPServer(mgr *TunnelManager, versionStr string) *mcp.Server {
 			AuthMode:    res.AuthMode,
 			Username:    res.Username,
 			Secret:      res.Secret,
+			WAGProfile:  res.WAGProfile,
+			WAGScopes:   res.WAGScopes,
 			ExpiresAt:   res.ExpiresAt.Format(time.RFC3339),
 			TTLSeconds:  res.TTLSeconds,
 			UsageHint:   hint,

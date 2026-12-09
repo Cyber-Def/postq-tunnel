@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"math"
 	"net"
@@ -129,6 +130,9 @@ func (r *Registry) Register(subdomain string, session *yamux.Session, policy cor
 
 	if policy.ResponseTimeout <= 0 {
 		policy.ResponseTimeout = DefaultResponseTimeout
+	}
+	if policy.WAGProfile != "" {
+		policy.WAGRegistrationID = rand.Text()
 	}
 
 	semCap := r.maxStreamsPerTunnel

@@ -99,6 +99,27 @@ func TestParseFlagSet(t *testing.T) {
 			t.Fatal("expected error when both -auth and -api-key are specified")
 		}
 	})
+
+	t.Run("wag-profile and wag-scopes parsed and mutually exclusive with other auth", func(t *testing.T) {
+		fs := flag.NewFlagSet("qtun", flag.ContinueOnError)
+		cfg, err := ParseFlagSet(fs, []string{"-sub", "mytools", "-wag-profile", "Anthropic", "-wag-scopes", "mcp:read,mcp:write"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.WAGProfile != "anthropic" || len(cfg.WAGScopes) != 2 || cfg.WAGScopes[0] != "mcp:read" {
+			t.Fatalf("unexpected WAG config: %+v", cfg)
+		}
+
+		fs2 := flag.NewFlagSet("qtun", flag.ContinueOnError)
+		if _, err := ParseFlagSet(fs2, []string{"-sub", "mytools", "-wag-scopes", "mcp:read"}); err == nil {
+			t.Fatal("expected error when -wag-scopes is set without -wag-profile")
+		}
+
+		fs3 := flag.NewFlagSet("qtun", flag.ContinueOnError)
+		if _, err := ParseFlagSet(fs3, []string{"-sub", "mytools", "-wag-profile", "anthropic", "-api-key", "sk-1"}); err == nil {
+			t.Fatal("expected error when -wag-profile and -api-key are both set")
+		}
+	})
 }
 
 func TestRunTunnel_RejectedVsNetworkError(t *testing.T) {

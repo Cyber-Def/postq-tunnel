@@ -8,16 +8,17 @@ Traffic between the local agent and the VPS gateway runs over TLS 1.3 with hybri
 
 Unlike reverse SSH tunnels, `qtunnel` multiplexes streams inside the Go proxy process — connecting agents never receive OS accounts or shell access on the VPS.
 
-## Multiplexing, streaming, and Protocol v2
+## Multiplexing, streaming, and Protocol v3
 
 1. The agent holds a single persistent PQC TLS connection to the edge server and multiplexes concurrent HTTP, SSE, and WebSocket traffic over Yamux streams.
-2. Handshake protocol `v2` sends per-tunnel edge policies at mount time and parses JSON with `DisallowUnknownFields()`, ensuring version or policy mismatches always fail closed.
+2. Handshake protocol `v3` sends per-tunnel edge policies (including server-referenced WAG profiles and scopes) at mount time and parses JSON with `DisallowUnknownFields()`, ensuring version or policy mismatches always fail closed.
 3. Each active tunnel owns an isolated `http.Transport` with its own `ResponseHeaderTimeout` (`-response-timeout`, returning `504 Gateway Timeout` on timeout) and immediate streaming flushes (`FlushInterval: -1`), supporting long-TTFT reasoning models, SSE token streams, and persistent MCP Streamable HTTP streams without premature cutoffs.
 
 ## AI-ready edge controls
 
 Every policy is enforced at the edge VPS before traffic consumes local bandwidth or GPU compute:
 
+- **Workload Authorization Grant (WAG) Edge Gateway (`-wag-config`, `-wag-profile`, `-wag-scopes`)**: Uses [`github.com/Cyber-Def/go-wag`](https://github.com/Cyber-Def/go-wag) (pure Go 1.27 stdlib, zero external dependencies) to protect remote MCP servers and AI endpoints with per-agent short-lived identities instead of shared static keys. Supports built-in OAuth/WAG Authorization Server mode (`mode: "as"`, serving RFC 9728/8414 discovery + RFC 7523 `/oauth/token` and minting post-quantum **ML-DSA-65** RFC 9068 `at+jwt` tokens) as well as direct-bearer mode (`mode: "direct"`, e.g. `claude_tag`), with tenant isolation, single-use `jti` replay protection, and spoof-proof `X-QTUN-Agent-*` identity forwarding.
 - **IP/CIDR allowlists (`-allow-ip`)**: Drops unauthorized sources with `403`, honoring `X-Forwarded-For` only from explicitly configured `QTUN_TRUSTED_PROXIES`.
 - **Bearer / `X-API-Key` auth (`-api-key` / `QTUN_API_KEY`)**: Constant-time verification across one or multiple keys (for zero-downtime key rotation), sharing sliding-window brute-force lockout (`429`) with Basic Auth (`-auth`). Edge auth headers are stripped before forwarding upstream so tunnel secrets never leak into local services or logs.
 - **Path allowlists (`-allow-path`)**: Restricts public exposure to exact route prefixes (such as `/v1/`, `/mcp`, or `/webhook/`), blocking path-traversal sequences (`..`, `%2e%2e`, `\`) and hiding admin or `/metrics` routes.

@@ -12,9 +12,10 @@ import (
 // unexpected crashes, or resource issues in the JSON decoder + io.LimitReader pipeline.
 // Run with: go test -fuzz=FuzzReadHandshake ./internal/core/
 func FuzzReadHandshake(f *testing.F) {
-	f.Add([]byte(`{"version":"v2","subdomain":"myapp","token":"secret"}`))
-	f.Add([]byte(`{"version":"v2","subdomain":"vllm","token":"t","api_keys":["k1"],"host_header":"localhost:8000","response_timeout_sec":120,"max_rps":5,"max_concurrency":8,"max_concurrency_per_ip":2,"allow_paths":["/v1/"],"max_body_bytes":10485760}`))
-	f.Add([]byte(`{"version":"v2","subdomain":"x","token":"","unknown_field":true}`))
+	f.Add([]byte(`{"version":"v3","subdomain":"myapp","token":"secret"}`))
+	f.Add([]byte(`{"version":"v3","subdomain":"mytools","token":"t","wag_profile":"anthropic","wag_scopes":["mcp:read"],"allow_paths":["/mcp"]}`))
+	f.Add([]byte(`{"version":"v3","subdomain":"vllm","token":"t","api_keys":["k1"],"host_header":"localhost:8000","response_timeout_sec":120,"max_rps":5,"max_concurrency":8,"max_concurrency_per_ip":2,"allow_paths":["/v1/"],"max_body_bytes":10485760}`))
+	f.Add([]byte(`{"version":"v3","subdomain":"x","token":"","unknown_field":true}`))
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`[]`))
 	f.Add([]byte(``))

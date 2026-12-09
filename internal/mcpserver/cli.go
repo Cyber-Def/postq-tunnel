@@ -63,6 +63,7 @@ func ParseMCPFlags(args []string) (ManagerConfig, error) {
 	var (
 		cfg          ManagerConfig
 		allowPorts   string
+		allowWAGRaw  string
 		maxBodyRaw   string
 		maxRPS       float64
 		maxConc      int
@@ -75,6 +76,7 @@ func ParseMCPFlags(args []string) (ManagerConfig, error) {
 	fs.BoolVar(&cfg.Insecure, "insecure", envBool("QTUN_INSECURE"), "Skip TLS certificate verification (local dev only; env: QTUN_INSECURE)")
 	fs.StringVar(&cfg.LoopbackAddr, "loopback-addr", envOrDefault("QTUN_MCP_LOOPBACK", "127.0.0.1"), "Loopback IP to dial locally (127.0.0.1 or ::1)")
 	fs.StringVar(&allowPorts, "allow-ports", os.Getenv("QTUN_MCP_ALLOW_PORTS"), "Optional comma-separated allowed local ports/ranges, e.g. '3000-3999,5173,8000' (default: 1024-65535)")
+	fs.StringVar(&allowWAGRaw, "wag-profiles", os.Getenv("QTUN_MCP_WAG_PROFILES"), "Optional comma-separated server WAG profiles that MCP agents may select for auth_mode='wag' (env: QTUN_MCP_WAG_PROFILES)")
 	fs.StringVar(&cfg.AllowCIDRs, "allow-ip", os.Getenv("QTUN_ALLOW_IP"), "Optional CIDR whitelist automatically applied to every MCP tunnel (env: QTUN_ALLOW_IP)")
 	fs.DurationVar(&cfg.DefaultTTL, "default-ttl", envDuration("QTUN_MCP_DEFAULT_TTL", DefaultMCPDefaultTTL), "Default tunnel auto-close lifetime (env: QTUN_MCP_DEFAULT_TTL)")
 	fs.DurationVar(&cfg.MaxTTL, "max-ttl", envDuration("QTUN_MCP_MAX_TTL", DefaultMCPMaxTTL), "Hard maximum tunnel lifetime allowed for agents (env: QTUN_MCP_MAX_TTL)")
@@ -93,12 +95,23 @@ func ParseMCPFlags(args []string) (ManagerConfig, error) {
 	if err != nil {
 		return ManagerConfig{}, fmt.Errorf("invalid -allow-ports: %w", err)
 	}
+	var wagProfiles []string
+	for _, entry := range strings.Split(allowWAGRaw, ",") {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			valid, err := core.ValidateWAGProfile(trimmed)
+			if err != nil {
+				return ManagerConfig{}, fmt.Errorf("invalid -wag-profiles entry %q: %w", trimmed, err)
+			}
+			wagProfiles = append(wagProfiles, valid)
+		}
+	}
 	bodyBytes, err := core.ParseByteSize(maxBodyRaw)
 	if err != nil {
 		return ManagerConfig{}, fmt.Errorf("invalid -max-body-size: %w", err)
 	}
 
 	cfg.AllowPorts = ports
+	cfg.AllowWAGProfiles = wagProfiles
 	cfg.MaxRPS = maxRPS
 	cfg.MaxConcurrency = maxConc
 	cfg.MaxConcurrencyPerIP = maxConcPerIP

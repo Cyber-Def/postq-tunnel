@@ -20,6 +20,8 @@ var (
 	totalRateLimited     atomic.Uint64
 	totalForbidden       atomic.Uint64
 	totalUpstreamTimeout atomic.Uint64
+	totalWAGVerified     atomic.Uint64
+	totalWAGTokensIssued atomic.Uint64
 	ready                atomic.Bool
 )
 
@@ -93,6 +95,16 @@ func AddUpstreamTimeout() {
 	totalUpstreamTimeout.Add(1)
 }
 
+// AddWAGVerified increments the verified WAG / RFC 9068 access token counter.
+func AddWAGVerified() {
+	totalWAGVerified.Add(1)
+}
+
+// AddWAGTokenIssued increments the WAG OAuth token endpoint issuance counter.
+func AddWAGTokenIssued() {
+	totalWAGTokensIssued.Add(1)
+}
+
 // SetReady sets the server readiness state reported by /readyz.
 func SetReady(v bool) {
 	ready.Store(v)
@@ -117,6 +129,8 @@ func Reset() {
 	totalRateLimited.Store(0)
 	totalForbidden.Store(0)
 	totalUpstreamTimeout.Store(0)
+	totalWAGVerified.Store(0)
+	totalWAGTokensIssued.Store(0)
 	ready.Store(false)
 }
 
@@ -134,6 +148,8 @@ func ProbeMetrics() string {
 	rateLimited := totalRateLimited.Load()
 	forbidden := totalForbidden.Load()
 	upstreamTimeouts := totalUpstreamTimeout.Load()
+	wagVerified := totalWAGVerified.Load()
+	wagTokensIssued := totalWAGTokensIssued.Load()
 
 	return fmt.Sprintf(`# HELP qtun_active_tunnels The total number of active agent tunnels.
 # TYPE qtun_active_tunnels gauge
@@ -182,7 +198,15 @@ qtun_forbidden_total %d
 # HELP qtun_upstream_timeouts_total Total upstream response header timeouts (504).
 # TYPE qtun_upstream_timeouts_total counter
 qtun_upstream_timeouts_total %d
-`, active, read, written, handshakes, handshakesMs, netErrors, requests, authFailures, authLockouts, rateLimited, forbidden, upstreamTimeouts)
+
+# HELP qtun_wag_verified_total Total edge requests authorized via Workload Authorization Grant (WAG) or RFC 9068 access tokens.
+# TYPE qtun_wag_verified_total counter
+qtun_wag_verified_total %d
+
+# HELP qtun_wag_tokens_issued_total Total RFC 9068 access tokens minted by the edge WAG Authorization Server.
+# TYPE qtun_wag_tokens_issued_total counter
+qtun_wag_tokens_issued_total %d
+`, active, read, written, handshakes, handshakesMs, netErrors, requests, authFailures, authLockouts, rateLimited, forbidden, upstreamTimeouts, wagVerified, wagTokensIssued)
 }
 
 // MetricsHandler serves Prometheus metrics.
