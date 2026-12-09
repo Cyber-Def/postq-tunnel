@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/internal/version"
-	"github.com/Cyber-Def/postq-tunnel/pkg/logger"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/version"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/logger"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

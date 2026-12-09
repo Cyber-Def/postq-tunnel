@@ -9,8 +9,8 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
-      - -X github.com/Cyber-Def/postq-tunnel/internal/version.Version={{ .Version }}
-      - -X github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime={{ .Date }}
+      - -X github.com/Cyber-Def/postq-tunnel/v2/internal/version.Version={{ .Version }}
+      - -X github.com/Cyber-Def/postq-tunnel/v2/internal/version.BuildTime={{ .Date }}
     env:
       - CGO_ENABLED=0
     goos:
@@ -28,8 +28,8 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
-      - -X github.com/Cyber-Def/postq-tunnel/internal/version.Version={{ .Version }}
-      - -X github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime={{ .Date }}
+      - -X github.com/Cyber-Def/postq-tunnel/v2/internal/version.Version={{ .Version }}
+      - -X github.com/Cyber-Def/postq-tunnel/v2/internal/version.BuildTime={{ .Date }}
     env:
       - CGO_ENABLED=0
     goos:

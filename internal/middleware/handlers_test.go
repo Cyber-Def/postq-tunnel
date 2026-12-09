@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Cyber-Def/postq-tunnel/pkg/ratelimit"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/ratelimit"
 )
 
 func TestParseCIDRs(t *testing.T) {

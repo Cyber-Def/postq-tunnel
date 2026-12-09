@@ -11,11 +11,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Cyber-Def/postq-tunnel/internal/insight"
-	"github.com/Cyber-Def/postq-tunnel/internal/mcpserver"
-	"github.com/Cyber-Def/postq-tunnel/internal/version"
-	"github.com/Cyber-Def/postq-tunnel/pkg/client"
-	"github.com/Cyber-Def/postq-tunnel/pkg/logger"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/insight"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/mcpserver"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/version"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/client"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/logger"
 )
 
 const (

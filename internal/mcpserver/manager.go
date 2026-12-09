@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/pkg/client"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/client"
 )
 
 const (

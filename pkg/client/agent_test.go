@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/pkg/tunnel"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/tunnel"
 )
 
 func TestParseFlagSet(t *testing.T) {

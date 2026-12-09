@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/pkg/metrics"
-	"github.com/Cyber-Def/postq-tunnel/pkg/ratelimit"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/metrics"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/ratelimit"
 	"github.com/hashicorp/yamux"
 )
 

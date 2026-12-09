@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/internal/middleware"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/middleware"
 )
 
 // BuildPolicy validates all edge policy fields in a v3 HandshakeReq and returns a TunnelPolicy.

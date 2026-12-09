@@ -20,7 +20,7 @@ RUN mkdir -p /data && chown 65534:65534 /data
 # Build both statically linked binaries (qtun and qtunnel) in a single pass
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
-    -ldflags="-s -w -X 'github.com/Cyber-Def/postq-tunnel/internal/version.Version=${VERSION}' -X 'github.com/Cyber-Def/postq-tunnel/internal/version.BuildTime=${BUILD_TIME}'" \
+    -ldflags="-s -w -X 'github.com/Cyber-Def/postq-tunnel/v2/internal/version.Version=${VERSION}' -X 'github.com/Cyber-Def/postq-tunnel/v2/internal/version.BuildTime=${BUILD_TIME}'" \
     -o /out/ ./cmd/...
 
 # Stage 2: Runtime — minimal scratch image, no OS, no shell, minimal attack surface

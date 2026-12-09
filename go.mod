@@ -1,4 +1,4 @@
-module github.com/Cyber-Def/postq-tunnel
+module github.com/Cyber-Def/postq-tunnel/v2
 
 go 1.27
 

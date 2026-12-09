@@ -16,10 +16,10 @@ import (
 	"time"
 
 	wag "github.com/Cyber-Def/go-wag"
-	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/internal/server"
-	"github.com/Cyber-Def/postq-tunnel/pkg/ratelimit"
-	"github.com/Cyber-Def/postq-tunnel/pkg/tunnel"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/server"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/ratelimit"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/tunnel"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

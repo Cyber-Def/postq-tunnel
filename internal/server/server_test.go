@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Cyber-Def/postq-tunnel/internal/core"
-	"github.com/Cyber-Def/postq-tunnel/pkg/client"
-	"github.com/Cyber-Def/postq-tunnel/pkg/ratelimit"
-	"github.com/Cyber-Def/postq-tunnel/pkg/tunnel"
+	"github.com/Cyber-Def/postq-tunnel/v2/internal/core"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/client"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/ratelimit"
+	"github.com/Cyber-Def/postq-tunnel/v2/pkg/tunnel"
 )
 
 func TestTokenAuthenticator(t *testing.T) {
